@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（非公开报告）
+    url: https://github.com/carbon-wolf/lykos/security/advisories/new
+    about: 请勿用公开 issue 报告安全漏洞，详见 SECURITY.md

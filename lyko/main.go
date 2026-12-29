@@ -517,7 +517,7 @@ const usageText = `lyko — terminal-first fleet ops shell
 用法:
   lyko [全局标志] <子命令> [标志] [参数...]
 
-子命令（进程 / 安全门禁）:
+子命令（节点与执行）:
   nodes | list | agents | status   列出在线节点（id/user/host/arch/ver/elevated/integrity/…）
   exec  [-a id] [-y|--yes] [--dry-run] [--timeout 30s] [--max 1048576] [--stdin] [--async] <命令>
                                    执行命令（经过三层确定性安全门禁并写入审计日志）
@@ -529,7 +529,7 @@ const usageText = `lyko — terminal-first fleet ops shell
   ping  [-a id]                    往返延迟
   p2p-diag [-a id]                 P2P 打洞诊断
 
-子命令（文件）:
+子命令（文件传输）:
   ls    [-a id] [-r] <远端路径>     列目录（-r 递归）
   stat  [-a id] [--hash] <远端路径> 文件信息（--hash 附带 sha256）
   get   [-a id] [-r] [--resume] [--rate KB/s] [--relay|--urelay] [--parallel N]
@@ -539,23 +539,32 @@ const usageText = `lyko — terminal-first fleet ops shell
         [--progress] [-z|--compress] [--skip-existing] [--overwrite]
         [--tar] [--sync] [--checksum] <本地> <远端>
 
-子命令（网络 / 诊断 / 维护）:
+子命令（系统与桌面）:
   sysinfo    [-a id]               主机 OS/CPU/内存/磁盘/网卡/权限状态
   screenshot [-a id] [-o 文件|目录] 截取主屏为 PNG
   vnc        [-a id] [--fps 10] [--q 45] [--scale 0.6] [--view] [--port P] [--timeout 2h]
                                    浏览器屏幕查看与操控
+  clip       [-a id] get | set [--stdin] <文本>
+                                   读取/写入目标剪贴板
+  elevate    [-a id] [-y|--yes]    请求提权（需门禁确认）
+
+子命令（网络）:
   pf         [-a id] -L 本地端口:host:端口 [-R 远端端口:host:端口] [-D 本地SOCKS5端口]
                                    端口转发（等价 ssh -L/-R/-D）
-  clip       [-a id] get | set [--stdin] <文本>
-  elevate    [-a id] [-y|--yes]    请求提权（需门禁确认）
+
+子命令（监控）:
   watch      [-a 前缀] [--any] [--count 1] [--timeout 30m] [--exec "命令"] [-y|--yes]
+                                   监听节点上线事件（--exec 需门禁确认）
   wait       [-a id] [--timeout 60s]
+                                   等待指定节点上线
+
+子命令（凭据与维护）:
   generate   [-o lykod-node.json] [--label 标签] [-a 默认ID]
                                    在 lykohub 登记独立 key 并生成 lykod 运行时配置文件
   keys                             列出服务端凭据注册表（只显示前缀）
   revoke     [-y|--yes] <label或key前缀>
   update     [-a id] [-y|--yes] <本地 lykod.exe>
-  stop       [-a id] [-y|--yes]    优雅停止目标 lykod 进程（不删文件）
+  stop       [-a id] [-y|--yes]    优雅停止目标 lykod 进程
   help                             显示本帮助
 
 全局标志:

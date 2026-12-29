@@ -1,0 +1,59 @@
+name: 缺陷报告
+description: 报告 lykos 的功能缺陷或异常行为
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请先搜索已有 issue，避免重复。
+        请勿在 issue 中粘贴真实的密钥、令牌、公网地址或敏感日志；日志请先脱敏。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响组件
+      options:
+        - lyko（控制端）
+        - lykod（节点端）
+        - lykohub（服务端 / STUN / UDP 中继）
+        - common（协议 / P2P）
+        - 构建 / CI / 文档
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: 发布版本号或 git commit
+      placeholder: "例如 v0.1.0 或 6f10405"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      description: 操作系统、架构、是否走反向代理等
+      placeholder: "例如 Windows 11 amd64 节点 + Ubuntu 24.04 amd64 hub，nginx L4 透传"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 最小可复现的命令或配置（请用占位符替换真实密钥与地址）
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 包含 `--json` 输出、退出码或脱敏后的审计日志片段
+    validations:
+      required: true
