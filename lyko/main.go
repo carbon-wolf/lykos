@@ -53,11 +53,14 @@ type options struct {
 	watchExec    string
 	configSet    bool // 用户是否显式传了 generate 相关配置；false 且是终端时走交互向导
 	// config / safety / audit
-	configPath string
-	stun       string
-	auditLog   string
-	yes        bool
-	dryRun     bool
+	configPath  string
+	stun        string
+	auditLog    string
+	caCert      string
+	insecure    bool
+	insecureSet bool
+	yes         bool
+	dryRun      bool
 	// pf 端口转发
 	pfL []string
 	pfR []string
@@ -468,6 +471,25 @@ func takeFlag(argv []string, i int, o *options) (int, error) {
 		}
 		o.auditLog = v
 		return n, nil
+	case "--ca-cert":
+		v, n, err := get()
+		if err != nil {
+			return n, err
+		}
+		o.caCert = v
+		return n, nil
+	case "--insecure":
+		if hasVal {
+			b, berr := strconv.ParseBool(val)
+			if berr != nil {
+				return 0, fmt.Errorf("invalid --insecure value %q", val)
+			}
+			o.insecure = b
+		} else {
+			o.insecure = true
+		}
+		o.insecureSet = true
+		return 1, nil
 	case "--exec":
 		v, n, err := get()
 		if err != nil {
@@ -542,6 +564,8 @@ const usageText = `lyko — terminal-first fleet ops shell
   -u, --url / --ip / --user / --pass / --tok / --stun
                        连接与 STUN 参数（支持 LYKO_URL/IP/USER/PASS/TOKEN/STUN）
   --audit-log <path>   JSONL 审计日志路径（默认 ~/.lykos/audit.jsonl，设为 off 关闭）
+  --ca-cert <path>     用指定 PEM 证书/私有 CA 校验 lykohub（默认使用系统根证书；支持 LYKO_CA_CERT）
+  --insecure[=bool]    显式跳过服务端证书校验并允许明文 ws://（仅限调试；支持 LYKO_INSECURE=1）
   -y, --yes            自动确认 Tier 1 (confirm) 门禁操作（对 Tier 2 硬拒绝无效）
   --dry-run            仅做门禁评估并返回决策，不发送执行
   --json / --text      强制 JSON 或人类可读文本（非终端默认 JSON）
@@ -556,7 +580,7 @@ func mustDial(o *options, jsonOut bool) *ctl {
 	if len(o.urls) == 0 {
 		failOut(jsonOut, exitUsage, "no hub URL configured (set --url, LYKO_URL, or ~/.lykos/config.json)", o.agent)
 	}
-	c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok)
+	c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 	if err != nil {
 		failOut(jsonOut, exitNoAgent, "dial: "+err.Error(), "")
 		return nil
@@ -630,7 +654,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error: no hub URL configured (set --url, LYKO_URL, or ~/.lykos/config.json)")
 			os.Exit(exitUsage)
 		}
-		c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok)
+		c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "dial:", err)
 			os.Exit(exitNoAgent)

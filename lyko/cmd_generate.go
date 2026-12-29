@@ -37,6 +37,7 @@ type lykodConfigOut struct {
 	ID       string   `json:"id,omitempty"`
 	STUN     string   `json:"stun,omitempty"`
 	ReadOnly bool     `json:"readOnly,omitempty"`
+	CACert   string   `json:"caCert,omitempty"`
 }
 
 func genFail(jsonOut bool, code int, msg string, o genOut) int {
@@ -121,14 +122,23 @@ func runGenerate(o *options, jsonOut bool) int {
 		return fail(exitFailed, err.Error())
 	}
 
+	caCertOut := o.caCert
+	if strings.TrimSpace(caCertOut) != "" {
+		abs, aerr := filepath.Abs(caCertOut)
+		if aerr != nil {
+			return fail(exitFailed, "resolve ca-cert path: "+aerr.Error())
+		}
+		caCertOut = abs
+	}
 	cfg := lykodConfigOut{
-		URLs:  o.urls,
-		IPs:   o.ips,
-		User:  o.user,
-		Pass:  o.pass,
-		Token: tok,
-		ID:    o.agent,
-		STUN:  o.stun,
+		URLs:   o.urls,
+		IPs:    o.ips,
+		User:   o.user,
+		Pass:   o.pass,
+		Token:  tok,
+		ID:     o.agent,
+		STUN:   o.stun,
+		CACert: caCertOut,
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

@@ -26,13 +26,24 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o lykod.exe ./lyk
 
 ```bash
 ./lykohub \
-  -addr 127.0.0.1:8082 \
+  -addr 0.0.0.0:8082 \
+  -tls-cert /etc/lykohub/hub.crt \
+  -tls-key /etc/lykohub/hub.key \
   -auth "<64位十六进制控制端密钥>" \
   -keysfile /etc/lykohub/keys \
   -allowfile /etc/lykohub/ctrl-allow \
   -stun 0.0.0.0:3478 \
   -audit /var/log/lykohub/audit.jsonl
 ```
+
+内网无证书时可先用自签证书启动：
+
+```bash
+./lykohub -addr 0.0.0.0:8082 -tls-selfsign -tls-selfsign-out /etc/lykohub/hub.pem \
+  -tls-host hub.example.com -keysfile /etc/lykohub/keys -stun 0.0.0.0:3478
+```
+
+控制面使用标准 TLS 1.3。`-tls-selfsign-out` 指定的证书（及同目录 `<path>.key` 私钥）会持久化并在重启后复用；省略该参数则只在内存中生成临时证书。未配置任何 TLS 参数时，`lykohub` 仅在回环地址允许明文 ws（并打印警告），非回环地址必须显式 `-allow-plaintext` 才会启动。`lyko` 与 `lykod` 默认用系统根证书校验 `wss://` 服务端，拒绝明文 `ws://`；私有 CA 或自签证书通过 `--ca-cert` 指定（`lyko generate` 会把当前 `--ca-cert` 写入生成的节点配置）；`--insecure` 仅用于显式调试（同时允许明文 ws，且不能与 `--ca-cert` 同时使用）。若前置 nginx/CDN，必须使用 L4 TCP 透传，不要在前置代理上终结 TLS。
 
 `keysfile` 每行格式为 `<hexkey> <role> <label>`，支持的角色：
 - `agent`：节点端（`lykod`）
@@ -46,10 +57,11 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o lykod.exe ./lyk
 
 ```json
 {
-  "urls": ["wss://hub.example.com/ws"],
+  "urls": ["wss://hub.example.com:8082/ws"],
   "token": "<64位十六进制控制端密钥>",
   "stun": "hub.example.com:3478",
-  "auditLog": ""
+  "auditLog": "",
+  "caCert": "/etc/lykos/hub.pem"
 }
 ```
 

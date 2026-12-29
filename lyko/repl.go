@@ -16,7 +16,7 @@ import (
 	wa "github.com/carbon-wolf/lykos/common"
 )
 
-// 交互式 REPL（人工用）。AI / 脚本请用一次性子命令 + --json。
+// 交互式 REPL（人工用）。脚本与自动化请用一次性子命令 + --json。
 // 新手可直接输入 menu 打开一步步引导；老手用命令 + Tab 补全。
 
 var replCommands = []string{
@@ -215,7 +215,7 @@ func (r *replState) reconnect(manual bool) bool {
 			fmt.Fprintf(console, "[reconnect in %s...]\n", backoff[i])
 			time.Sleep(backoff[i])
 		}
-		nc, err := dial(o.urls, o.ips, o.user, o.pass, o.tok)
+		nc, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 		if err == nil {
 			r.setC(nc)
 			nc.agents = nc.awaitAgents(2 * time.Second)
@@ -697,12 +697,12 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		opts := vncOpts{
-			FPS:     f.intVal("fps", 10),
-			Q:       f.intVal("q", f.intVal("quality", 45)),
-			Scale:   0.6,
+			FPS:      f.intVal("fps", 10),
+			Q:        f.intVal("q", f.intVal("quality", 45)),
+			Scale:    0.6,
 			ViewOnly: f.bools["view"],
-			Port:    f.intVal("port", 0),
-			Timeout: flagDuration(f, "timeout", 2*time.Hour),
+			Port:     f.intVal("port", 0),
+			Timeout:  flagDuration(f, "timeout", 2*time.Hour),
 		}
 		if s := f.values["scale"]; s != "" {
 			if v, err := strconv.ParseFloat(s, 64); err == nil && v >= 0.25 && v <= 1 {

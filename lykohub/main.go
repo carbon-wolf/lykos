@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/base64"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	wa "github.com/carbon-wolf/lykos/common"
+	"github.com/gorilla/websocket"
 )
 
 var upgrader = websocket.Upgrader{
@@ -74,7 +74,6 @@ func (l cidrList) contains(ip string) bool {
 
 type peer struct {
 	conn      *websocket.Conn
-	enc       *wa.Session
 	role      string
 	keyLabel  string
 	readOnly  bool
@@ -99,9 +98,6 @@ func (p *peer) writeLoop() {
 		case <-p.done:
 			return
 		case b := <-p.out:
-			if p.enc != nil {
-				b = p.enc.Seal(b)
-			}
 			_ = p.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 			if err := p.conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
 				return
@@ -119,7 +115,7 @@ func (p *peer) close() {
 
 // send 非阻塞入队：慢消费者队列打满时只断开该慢连接，绝不阻塞 agent 读循环或其它连接。
 func (p *peer) send(m *wa.Msg) error {
-	b := wa.EncodeMsg(m) // 未加密入队，由本 peer 唯一 writeLoop 按序 Seal 后写出
+	b := wa.EncodeMsg(m) // 入队，由本 peer 唯一 writeLoop 按序写出
 	select {
 	case <-p.done:
 		return errors.New("peer closed")
@@ -132,18 +128,13 @@ func (p *peer) send(m *wa.Msg) error {
 	}
 }
 
-// recv 读一帧业务消息（若启用信封则先解密）。解码失败返回 (nil, nil) 让调用方跳过。
+// recv 读一帧业务消息。解码失败返回 (nil, nil) 让调用方跳过。
 func (p *peer) recv(c *websocket.Conn) (*wa.Msg, error) {
 	_, data, err := c.ReadMessage()
 	if err != nil {
 		return nil, err
 	}
 	_ = c.SetReadDeadline(time.Now().Add(75 * time.Second))
-	if p.enc != nil {
-		if data, err = p.enc.Open(data); err != nil {
-			return nil, err
-		}
-	}
 	m, derr := wa.DecodeMsg(data)
 	if derr != nil {
 		return nil, nil
@@ -355,18 +346,11 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 应用层信封：客户端在握手头里带临时 X25519 公钥（base64）
-	var clientPub []byte
-	if sPub := r.Header.Get("X-CT-Pub"); sPub != "" {
-		if b, err := base64.StdEncoding.DecodeString(sPub); err == nil && len(b) == 32 {
-			clientPub = b
-		}
-	}
-
 	c, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
+	c.SetReadLimit(2 << 20) // 单帧上限 2MB，防止认证后的超大消息打爆内存
 	p := newPeer(c)
 	p.keyLabel = keyEnt.label
 	p.readOnly = keyEnt.role == "ctrl-ro"
@@ -382,22 +366,6 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		h.drop(p)
 		p.close()
 	}()
-
-	if len(clientPub) == 32 {
-		priv, serverPub, kerr := wa.GenerateKeyPair()
-		if kerr != nil {
-			return
-		}
-		sess, serr := wa.NewSession(priv, serverPub, clientPub, true)
-		if serr != nil {
-			return
-		}
-		p.enc = sess
-		_ = c.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		if err := c.WriteMessage(websocket.BinaryMessage, serverPub); err != nil {
-			return
-		}
-	}
 
 	first, err := p.recv(c)
 	if err != nil || first == nil {
@@ -510,6 +478,25 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func selfSignHosts(addr, extra string) []string {
+	hosts := []string{"localhost", "127.0.0.1", "::1"}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		hosts = append(hosts, h)
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		host = strings.Trim(host, "[]")
+		if host != "" && host != "0.0.0.0" && host != "::" {
+			hosts = append(hosts, host)
+		}
+	}
+	for _, h := range strings.Split(extra, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8082", "listen address")
 	authHex := flag.String("auth", "", "comma separated hex HMAC key(s) for ctrl role (empty disables static key)")
@@ -517,6 +504,12 @@ func main() {
 	stunAddr := flag.String("stun", "", "STUN/UDP relay listen addr, e.g. 0.0.0.0:3478 (empty disables)")
 	allowFile := flag.String("allowfile", "/etc/lykohub/ctrl-allow", "CIDR list limiting ctrl role; missing/empty = allow all")
 	auditLog := flag.String("audit", os.Getenv("LYKOHUB_AUDIT_LOG"), "JSONL audit log path (empty or 'off' disables)")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate PEM file (minimum TLS 1.3)")
+	tlsKey := flag.String("tls-key", "", "TLS private key PEM file")
+	tlsSelfSign := flag.Bool("tls-selfsign", false, "serve TLS with a self-signed CA + server certificate (no -tls-cert/-tls-key needed)")
+	tlsSelfSignOut := flag.String("tls-selfsign-out", "", "with -tls-selfsign: persist the certificate PEM here (private key stored at <path>.key); reused on restart. Empty = ephemeral in-memory certificate")
+	tlsHosts := flag.String("tls-host", "", "comma separated extra hostnames/IPs for the -tls-selfsign certificate")
+	allowPlaintext := flag.Bool("allow-plaintext", false, "explicitly allow serving plaintext ws:// on a non-loopback address (not recommended)")
 	flag.Parse()
 
 	h := &hub{
@@ -542,9 +535,95 @@ func main() {
 	}
 	log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.fileEntries()), *keysFile)
 	h.allow = loadAllow(*allowFile)
-	log.Printf("lykohub listening on %s (token=%v, ctrl-allow=%d entries, audit=%v)", *addr, h.auth != nil, len(h.allow), h.audit != nil)
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	if *tlsSelfSign && (*tlsCert != "" || *tlsKey != "") {
+		log.Fatal("-tls-selfsign cannot be combined with -tls-cert/-tls-key")
+	}
+	listening := func() {
+		log.Printf("lykohub listening on %s (token=%v, ctrl-allow=%d entries, audit=%v)", *addr, h.auth != nil, len(h.allow), h.audit != nil)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		h.ws(w, r)
 	})
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
+
+	switch {
+	case *tlsSelfSign:
+		hosts := selfSignHosts(*addr, *tlsHosts)
+		var (
+			cert     tls.Certificate
+			fp       string
+			loaded   bool
+			serr     error
+			certPath = strings.TrimSpace(*tlsSelfSignOut)
+		)
+		if certPath != "" {
+			cert, _, fp, loaded, serr = wa.LoadOrCreateSelfSigned(certPath, certPath+".key", hosts)
+			if serr != nil {
+				log.Fatalf("tls-selfsign: %v", serr)
+			}
+			if loaded {
+				log.Printf("TLS self-signed certificate loaded from %s (key %s.key, sha256 %s)", certPath, certPath, fp)
+			} else {
+				log.Printf("TLS self-signed certificate created: %s (key %s.key, sha256 %s)", certPath, certPath, fp)
+			}
+			log.Printf("clients must connect with wss:// and --ca-cert %s", certPath)
+		} else {
+			cert, _, fp, serr = wa.GenerateSelfSignedCert(hosts)
+			if serr != nil {
+				log.Fatalf("tls-selfsign: %v", serr)
+			}
+			log.Printf("TLS ephemeral self-signed certificate sha256 %s; pass -tls-selfsign-out <cert.pem> to persist one for --ca-cert", fp)
+		}
+		srv.TLSConfig = wa.ServerTLSConfig()
+		srv.TLSConfig.Certificates = []tls.Certificate{cert}
+		listening()
+		log.Fatal(srv.ListenAndServeTLS("", ""))
+	case *tlsCert != "" || *tlsKey != "":
+		if *tlsCert == "" || *tlsKey == "" {
+			log.Fatal("both -tls-cert and -tls-key are required")
+		}
+		srv.TLSConfig = wa.ServerTLSConfig()
+		listening()
+		log.Fatal(srv.ListenAndServeTLS(*tlsCert, *tlsKey))
+	default:
+		if !addrIsLoopback(*addr) && !*allowPlaintext {
+			log.Fatal("refusing to serve plaintext ws:// on a non-loopback address: configure -tls-cert/-tls-key or -tls-selfsign (or explicitly pass -allow-plaintext)")
+		}
+		log.Printf("WARNING: serving plaintext ws:// WITHOUT TLS (loopback or -allow-plaintext). Use -tls-cert/-tls-key or -tls-selfsign. " +
+			"If a reverse proxy handles TLS, it must use L4 TCP passthrough, not TLS termination.")
+		listening()
+		log.Fatal(srv.ListenAndServe())
+	}
+}
+
+// addrIsLoopback reports whether addr only binds loopback interfaces. An empty
+// host (":8082", "", or a bare port) means "all interfaces" and is NOT loopback.
+func addrIsLoopback(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

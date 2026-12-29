@@ -20,7 +20,11 @@ func runP2PDiag(o *options, jsonOut bool) int {
 	id := c.nextID("pd")
 	subCh := c.subscribe(id)
 	defer c.unsubscribe(id)
-	c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "diag", D: string(p.Pub()), E: string(wa.EncodeCands(localCands))})
+	m1, herr := p.StartHandshake()
+	if herr != nil {
+		failOut(jsonOut, exitFailed, herr.Error(), agentID)
+	}
+	c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "diag", D: string(m1), E: string(wa.EncodeCands(localCands))})
 
 	var peerCands []wa.P2PCand
 	derived := false
@@ -55,8 +59,14 @@ func runP2PDiag(o *options, jsonOut bool) int {
 			}
 			switch m.Cmd {
 			case "ack":
-				if e := p.Derive([]byte(m.D)); e == nil {
+				if derived {
+					break
+				}
+				if _, e := p.HandshakeStep([]byte(m.D)); e == nil {
 					derived = true
+				} else {
+					out.Error = "handshake: " + e.Error()
+					goto done
 				}
 			case "diag_cand":
 				peerCands = wa.DecodeCands([]byte(m.D))

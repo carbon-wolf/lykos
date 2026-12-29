@@ -122,12 +122,13 @@ func (a *agent) handleP2P(m *wa.Msg) {
 				return
 			}
 			defer p.Close()
-			if err := p.Derive([]byte(d)); err != nil {
+			msg2, herr := p.HandshakeStep([]byte(d))
+			if herr != nil {
 				return
 			}
 			cands := p.Cands(a.stunServer())
 			stun2, stun2err := wa.StunAddr(p.UDPSocket(), "stun.miwifi.com:3478", 2*time.Second)
-			a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "ack", D: string(p.Pub())})
+			a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "ack", D: string(msg2)})
 			a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "diag_cand", D: string(wa.EncodeCands(cands))})
 			peerCands := wa.DecodeCands([]byte(e))
 			_, perr := p.Punch(peerCands, 5*time.Second)
@@ -144,9 +145,10 @@ func (a *agent) handleP2P(m *wa.Msg) {
 			a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "err", Msg: "newp2p"})
 			return
 		}
-		if err := p.Derive([]byte(m.D)); err != nil {
+		msg2, herr := p.HandshakeStep([]byte(m.D))
+		if herr != nil {
 			p.Close()
-			a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "err", Msg: "derive"})
+			a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "err", Msg: "handshake"})
 			return
 		}
 		s := &p2pSess{p: p, cands: make(chan []wa.P2PCand, 1), relayCh: make(chan relayReq, 2)}
@@ -161,8 +163,19 @@ func (a *agent) handleP2P(m *wa.Msg) {
 		a.p2p[m.ID] = s
 		a.mu.Unlock()
 		startP2PJanitor(a)
-		a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "ack", D: string(p.Pub())})
+		a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "ack", D: string(msg2)})
 		safeAgentGo("p2pRun", func() { a.p2pRun(m.ID, reqFromMsg(m), s) })
+	case "confirm":
+		a.mu.Lock()
+		s := a.p2p[m.ID]
+		a.mu.Unlock()
+		if s != nil {
+			s.touch()
+			if cerr := s.p.ConfirmHandshake([]byte(m.D)); cerr != nil {
+				a.p2pFailSess(m.ID, s, "handshake-confirm")
+				a.removeSession(m.ID, s)
+			}
+		}
 	case "cand":
 		a.mu.Lock()
 		s := a.p2p[m.ID]

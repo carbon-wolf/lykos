@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -21,6 +22,8 @@ type appCfg struct {
 	ID       string   `json:"id,omitempty"`
 	STUN     string   `json:"stun,omitempty"`
 	ReadOnly bool     `json:"readOnly,omitempty"`
+	CACert   string   `json:"caCert,omitempty"`
+	Insecure bool     `json:"insecure,omitempty"`
 }
 
 func defaultLykodConfigPaths() []string {
@@ -95,6 +98,12 @@ func loadCfg(explicitPath string) (*appCfg, error) {
 		if fc.ReadOnly {
 			merged.ReadOnly = true
 		}
+		if fc.CACert != "" {
+			merged.CACert = fc.CACert
+		}
+		if fc.Insecure {
+			merged.Insecure = true
+		}
 	}
 	// Environment variable overrides
 	if v := os.Getenv("LYKOD_URL"); v != "" {
@@ -122,6 +131,14 @@ func loadCfg(explicitPath string) (*appCfg, error) {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("LYKOD_READ_ONLY"))); v == "1" || v == "true" || v == "yes" {
 		merged.ReadOnly = true
+	}
+	if v := os.Getenv("LYKOD_CA_CERT"); v != "" {
+		merged.CACert = v
+	}
+	if v, ok := os.LookupEnv("LYKOD_INSECURE"); ok && strings.TrimSpace(v) != "" {
+		if b, perr := strconv.ParseBool(strings.TrimSpace(v)); perr == nil {
+			merged.Insecure = b
+		}
 	}
 	return merged, nil
 }

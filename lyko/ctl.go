@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -18,8 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
 	wa "github.com/carbon-wolf/lykos/common"
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -49,7 +48,6 @@ type routeEnt struct {
 
 type ctl struct {
 	conn          *websocket.Conn
-	enc           *wa.Session
 	mu            sync.Mutex
 	msgCh         chan wa.Msg
 	agCh          chan wa.Msg
@@ -73,9 +71,6 @@ func (c *ctl) send(m *wa.Msg) {
 	b := wa.EncodeMsg(m)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.enc != nil {
-		b = c.enc.Seal(b)
-	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_ = c.conn.WriteMessage(websocket.BinaryMessage, b)
 }
@@ -85,11 +80,20 @@ func (c *ctl) nextID(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, c.tag, n)
 }
 
-func dial(urls, ips []string, user, pass, tokKey string) (*ctl, error) {
+func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) (*ctl, error) {
+	for _, u := range urls {
+		if err := wa.ValidateHubURL(u, insecure); err != nil {
+			return nil, err
+		}
+	}
+	tlsCfg, terr := wa.ClientTLSConfig(caFile, insecure)
+	if terr != nil {
+		return nil, terr
+	}
 	mk := func(ip string) *websocket.Dialer {
 		d := &websocket.Dialer{
 			HandshakeTimeout: 12 * time.Second,
-			TLSClientConfig:  &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig:  tlsCfg,
 		}
 		if ip != "" {
 			d.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -103,10 +107,6 @@ func dial(urls, ips []string, user, pass, tokKey string) (*ctl, error) {
 		}
 		return d
 	}
-	priv, pub, kerr := wa.GenerateKeyPair()
-	if kerr != nil {
-		return nil, kerr
-	}
 	hdr := func() http.Header {
 		h := http.Header{}
 		h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+pass)))
@@ -114,7 +114,6 @@ func dial(urls, ips []string, user, pass, tokKey string) (*ctl, error) {
 			h.Set("X-CT-Token", wa.MakeToken(tokKey))
 		}
 		h.Set("X-CT-Role", "ctrl")
-		h.Set("X-CT-Pub", base64.StdEncoding.EncodeToString(pub))
 		return h
 	}
 	var conn *websocket.Conn
@@ -156,23 +155,6 @@ func dial(urls, ips []string, user, pass, tokKey string) (*ctl, error) {
 		files:  map[string]*os.File{},
 		tag:    hex.EncodeToString(tagB[:]),
 	}
-	// 信封密钥交换：读服务端 32 字节公钥帧（必须在启动读循环之前）。
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	mt, spub, err := conn.ReadMessage()
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if mt != websocket.BinaryMessage || len(spub) != 32 {
-		_ = conn.Close()
-		return nil, errors.New("bad envelope handshake")
-	}
-	sess, serr := wa.NewSession(priv, spub, pub, false)
-	if serr != nil {
-		_ = conn.Close()
-		return nil, serr
-	}
-	c.enc = sess
 	// 心跳：每 25s ping，读超时 75s；pong 或任意数据帧都会续期。
 	_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
 	conn.SetPongHandler(func(string) error {
@@ -205,13 +187,6 @@ func dial(urls, ips []string, user, pass, tokKey string) (*ctl, error) {
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
-			data, oerr := sess.Open(data)
-			if oerr != nil {
-				if os.Getenv("AGCTL_DEBUG") != "" {
-					fmt.Fprintf(os.Stderr, "[ctl sess open err] %v\n", oerr)
-				}
-				return
-			}
 			if m, derr := wa.DecodeMsg(data); derr == nil {
 				c.routeMsg(*m)
 			}

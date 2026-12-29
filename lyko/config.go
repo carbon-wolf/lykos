@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -17,6 +19,8 @@ type clientFileConfig struct {
 	Agent    string   `json:"agent,omitempty"`
 	STUN     string   `json:"stun,omitempty"`
 	AuditLog string   `json:"auditLog,omitempty"`
+	CACert   string   `json:"caCert,omitempty"`
+	Insecure bool     `json:"insecure,omitempty"`
 }
 
 func defaultLykoConfigPath() string {
@@ -89,11 +93,13 @@ func applyConfigAndEnv(o *options) error {
 	}
 
 	var fcURLs, fcIPs []string
-	var fcUser, fcPass, fcTok, fcAgent, fcSTUN, fcAudit string
+	var fcUser, fcPass, fcTok, fcAgent, fcSTUN, fcAudit, fcCA string
+	var fcInsecure bool
 	if fc != nil {
 		fcURLs, fcIPs = fc.URLs, fc.IPs
 		fcUser, fcPass, fcTok = fc.User, fc.Pass, fc.Tok
 		fcAgent, fcSTUN, fcAudit = fc.Agent, fc.STUN, fc.AuditLog
+		fcCA, fcInsecure = fc.CACert, fc.Insecure
 	}
 
 	o.urls = pickSlice(o.urls, nil, "LYKO_URL", fcURLs, def.URLs)
@@ -106,6 +112,22 @@ func applyConfigAndEnv(o *options) error {
 	o.agent = pickStr(o.agent, []string{"LYKO_AGENT", "AGCTL_AGENT"}, fcAgent, "")
 	o.stun = pickStr(o.stun, []string{"LYKO_STUN"}, fcSTUN, def.STUN)
 	o.auditLog = pickStr(o.auditLog, []string{"LYKO_AUDIT_LOG"}, fcAudit, defaultAuditLogPath())
+	o.caCert = pickStr(o.caCert, []string{"LYKO_CA_CERT"}, fcCA, "")
+	if !o.insecureSet {
+		if v, ok := os.LookupEnv("LYKO_INSECURE"); ok && strings.TrimSpace(v) != "" {
+			if b, perr := strconv.ParseBool(strings.TrimSpace(v)); perr == nil {
+				o.insecure = b
+			}
+		} else if fcInsecure {
+			o.insecure = true
+		}
+	}
+	if o.insecure && o.caCert != "" {
+		return fmt.Errorf("conflicting TLS options: ca-cert (%s) cannot be combined with insecure", o.caCert)
+	}
+	if o.insecure {
+		fmt.Fprintln(os.Stderr, "WARNING: hub certificate verification disabled (--insecure / LYKO_INSECURE)")
+	}
 
 	activeSTUNAddr = resolveSTUNAddr(o.stun, o.ips, o.urls)
 	return nil

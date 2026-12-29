@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,12 +15,18 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// UDP 打洞 + 可靠加密直连通道（无外部依赖）。
-// 控制信令（公钥、候选地址）走已有的 ctld 加密通道；数据走两端直连 UDP，
-// 每包 AES-256-GCM 加密，Go-Back-N 窗口保证顺序与重传，失败由上层回落到 ctld 中继。
+// UDP 打洞 + 可靠加密直连通道（仅使用 Go 标准库密码原语）。
+// 握手：两端各生成临时 X25519 密钥对，公钥经 lykohub 的 TLS 控制面转发后做 ECDH；
+// 所有派生都把固定 prologue 与两端公钥组成的 transcript 作为 HKDF salt，
+// 双向各有一个密钥确认 MAC（发起方在收到响应方公钥时立即校验，响应方在收到
+// 发起方确认后校验），篡改任何握手消息都会在握手阶段被拒。
+// 密钥：crypto/hkdf (HKDF-SHA256) 派生双向 AES-256-GCM 密钥与打洞探测 HMAC 密钥；
+// 每个 UDP 报文用由 (tid, seq, type) 决定的独立 nonce 加密，允许乱序与重传。
+// 可靠传输（Selective Repeat 滑动窗口）仍是自有实现，失败由上层回落到 WSS 中继。
 
 const (
 	p2pMagic     = 0x57475450
@@ -195,19 +202,39 @@ func LocalCands(port int) []P2PCand {
 	return out
 }
 
+// 握手消息格式：[version][32B pubkey] / [version][32B pubkey][32B confirm]。
+// 版本字节用于拒绝旧版对端，避免双方静默派生出不同密钥。
+const (
+	p2pHSVersion    byte = 0x02
+	p2pHSMsg1Len         = 1 + 32
+	p2pHSMsg2Len         = 1 + 32 + 32
+	p2pHSConfirmLen      = 1 + 32
+)
+
+var p2pTranscriptPrefix = []byte("lykos-p2p-v2 transcript\x00")
+
 // P2P 是一条直连会话（两端各持一个实例）。
 type P2P struct {
 	conn     *net.UDPConn
 	priv     *ecdh.PrivateKey
 	pub      []byte
-	peerPub  []byte
 	sendAEAD cipher.AEAD
 	recvAEAD cipher.AEAD
 	probeKey []byte
 	isClient bool
 
+	hsMu         sync.Mutex
+	hsSent       bool
+	hsFailed     bool
+	responderMsg []byte // 响应方缓存的 m2，用于幂等重发
+	confirmI     []byte // 发起方确认 MAC
+	confirmR     []byte // 响应方确认 MAC
+	confirmed    atomic.Bool
+
 	mu          sync.Mutex
+	nonceDead   bool
 	ackCtr      uint32
+	tidCtr      uint32
 	peerAddr    *net.UDPAddr
 	punchCancel chan struct{}
 	cancelPunch bool
@@ -241,16 +268,18 @@ func NewP2P(isClient bool, stunServer ...string) (*P2P, error) {
 	}
 	_ = conn.SetReadBuffer(8 << 20)
 	_ = conn.SetWriteBuffer(8 << 20)
-	priv, pub, err := GenerateKeyPair()
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &P2P{conn: conn, priv: priv, pub: pub, isClient: isClient, relayStop: make(chan struct{})}, nil
+	return &P2P{
+		conn: conn, priv: priv, pub: priv.PublicKey().Bytes(),
+		isClient: isClient, relayStop: make(chan struct{}),
+	}, nil
 }
 
-func (p *P2P) Pub() []byte { return p.pub }
-func (p *P2P) Port() int   { return p.conn.LocalAddr().(*net.UDPAddr).Port }
+func (p *P2P) Port() int { return p.conn.LocalAddr().(*net.UDPAddr).Port }
 func (p *P2P) PeerAddr() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -410,8 +439,115 @@ func (p *P2P) Cands(stunServer string) []P2PCand {
 	return out
 }
 
-// Derive 用对端公钥（经 ctld 转发）派生双向加密密钥与探测 HMAC 密钥。
-func (p *P2P) Derive(peerPub []byte) error {
+// StartHandshake 由发起方（控制端）调用，返回握手消息 m1（[version][公钥]），经控制面（TLS 认证通道）转交对端。
+func (p *P2P) StartHandshake() ([]byte, error) {
+	if !p.isClient {
+		return nil, errP2PBadFrame
+	}
+	p.hsMu.Lock()
+	defer p.hsMu.Unlock()
+	if p.hsFailed {
+		return nil, errP2PAuth
+	}
+	p.hsSent = true
+	msg := make([]byte, 0, p2pHSMsg1Len)
+	msg = append(msg, p2pHSVersion)
+	msg = append(msg, p.pub...)
+	return msg, nil
+}
+
+// HandshakeStep 推进握手：
+//   - 响应方（agent）：传入 m1，返回 m2 = [version][本端公钥][确认 MAC]；此时尚未确认，需等待 ConfirmHandshake；
+//   - 发起方（ctrl）：传入 m2，校验响应方确认 MAC（失败即报错），返回 m3 = [version][发起方确认 MAC] 供发送给对端。
+//
+// 重复调用是幂等的：发起方已确认时返回 (nil, nil)；响应方重复收到 m1 时返回缓存的 m2。
+func (p *P2P) HandshakeStep(in []byte) ([]byte, error) {
+	p.hsMu.Lock()
+	defer p.hsMu.Unlock()
+	if p.hsFailed {
+		return nil, errP2PAuth
+	}
+	if p.isClient {
+		if p.confirmed.Load() {
+			return nil, nil
+		}
+		if !p.hsSent {
+			return nil, errP2PBadFrame
+		}
+		if len(in) != p2pHSMsg2Len || in[0] != p2pHSVersion {
+			p.hsFailed = true
+			return nil, errP2PBadFrame
+		}
+		if err := p.deriveKeys(in[1:33]); err != nil {
+			p.hsFailed = true
+			return nil, err
+		}
+		if !hmac.Equal(p.confirmR, in[33:65]) {
+			p.clearKeysLocked()
+			p.hsFailed = true
+			return nil, errP2PAuth
+		}
+		m3 := make([]byte, 0, p2pHSConfirmLen)
+		m3 = append(m3, p2pHSVersion)
+		m3 = append(m3, p.confirmI...)
+		p.confirmed.Store(true)
+		return m3, nil
+	}
+	if p.responderMsg != nil {
+		return append([]byte(nil), p.responderMsg...), nil
+	}
+	if len(in) != p2pHSMsg1Len || in[0] != p2pHSVersion {
+		p.hsFailed = true
+		return nil, errP2PBadFrame
+	}
+	if err := p.deriveKeys(in[1:33]); err != nil {
+		p.hsFailed = true
+		return nil, err
+	}
+	m2 := make([]byte, 0, p2pHSMsg2Len)
+	m2 = append(m2, p2pHSVersion)
+	m2 = append(m2, p.pub...)
+	m2 = append(m2, p.confirmR...)
+	p.responderMsg = m2
+	return append([]byte(nil), m2...), nil
+}
+
+// ConfirmHandshake 由响应方（agent）调用，校验发起方发来的确认 MAC。
+// 重复调用是幂等的；校验失败后该会话永久失效。
+func (p *P2P) ConfirmHandshake(in []byte) error {
+	p.hsMu.Lock()
+	defer p.hsMu.Unlock()
+	if p.hsFailed {
+		return errP2PAuth
+	}
+	if p.confirmed.Load() {
+		return nil
+	}
+	if p.isClient || p.sendAEAD == nil {
+		return errP2PBadFrame
+	}
+	if len(in) != p2pHSConfirmLen || in[0] != p2pHSVersion || !hmac.Equal(p.confirmI, in[1:33]) {
+		p.clearKeysLocked()
+		p.hsFailed = true
+		return errP2PAuth
+	}
+	p.confirmed.Store(true)
+	return nil
+}
+
+// HandshakeReady 报告握手是否已双向确认完成。
+func (p *P2P) HandshakeReady() bool { return p.confirmed.Load() }
+
+// clearKeysLocked 清除派生密钥与确认 MAC。probeKey 不在此清除：Punch 在并发
+// goroutine 中会读它，且握手失败已由 hsFailed 与 confirmed=false 封死，清除无收益。
+func (p *P2P) clearKeysLocked() {
+	p.sendAEAD = nil
+	p.recvAEAD = nil
+	p.confirmI = nil
+	p.confirmR = nil
+}
+
+func (p *P2P) deriveKeys(peerPub []byte) error {
 	if len(peerPub) != 32 {
 		return errP2PBadFrame
 	}
@@ -423,31 +559,60 @@ func (p *P2P) Derive(peerPub []byte) error {
 	if err != nil {
 		return err
 	}
-	var sPub, cPub []byte
+	var cPub, sPub []byte
 	if p.isClient {
 		cPub, sPub = p.pub, peerPub
 	} else {
 		cPub, sPub = peerPub, p.pub
 	}
-	salt := sha256.Sum256(append(append([]byte(nil), cPub...), sPub...))
-	mac := hmac.New(sha256.New, salt[:])
-	mac.Write(shared)
-	prk := mac.Sum(nil)
-	c2s, err := p2pAEAD(hkdfExpand(prk, "wa-p2p-v1 c2s", 32))
+	th := sha256.New()
+	th.Write(p2pTranscriptPrefix)
+	th.Write(cPub)
+	th.Write(sPub)
+	transcript := th.Sum(nil)
+
+	c2sKey, err := hkdf.Key(sha256.New, shared, transcript, "lykos p2p v2 c2s", 32)
 	if err != nil {
 		return err
 	}
-	s2c, err := p2pAEAD(hkdfExpand(prk, "wa-p2p-v1 s2c", 32))
+	s2cKey, err := hkdf.Key(sha256.New, shared, transcript, "lykos p2p v2 s2c", 32)
 	if err != nil {
 		return err
 	}
-	p.peerPub = append([]byte(nil), peerPub...)
-	p.probeKey = hkdfExpand(prk, "wa-p2p-v1 probe", 32)
+	c2s, err := p2pAEAD(c2sKey)
+	if err != nil {
+		return err
+	}
+	s2c, err := p2pAEAD(s2cKey)
+	if err != nil {
+		return err
+	}
+	pk, err := hkdf.Key(sha256.New, shared, transcript, "lykos p2p v2 probe", 32)
+	if err != nil {
+		return err
+	}
+	ki, err := hkdf.Key(sha256.New, shared, transcript, "lykos p2p v2 confirm-i", 32)
+	if err != nil {
+		return err
+	}
+	kr, err := hkdf.Key(sha256.New, shared, transcript, "lykos p2p v2 confirm-r", 32)
+	if err != nil {
+		return err
+	}
+	mac := func(key []byte) []byte {
+		m := hmac.New(sha256.New, key)
+		m.Write([]byte("lykos-p2p-v2 confirm\x00"))
+		m.Write(transcript)
+		return m.Sum(nil)
+	}
 	if p.isClient {
 		p.sendAEAD, p.recvAEAD = c2s, s2c
 	} else {
 		p.sendAEAD, p.recvAEAD = s2c, c2s
 	}
+	p.probeKey = pk
+	p.confirmI = mac(ki)
+	p.confirmR = mac(kr)
 	return nil
 }
 
@@ -634,7 +799,9 @@ func chooseAddr(list []*net.UDPAddr) *net.UDPAddr {
 	return list[0]
 }
 
-func p2pNonce(tid uint32, seq uint32, tag byte) []byte {
+// p2pNonce 生成 12 字节 AES-GCM nonce：tid(4) | seq(4) | type(1)。
+// tid 由发起方每条链路单调递增分配，同一方向的 (tid, type, seq) 组合不重复。
+func p2pNonce(tid, seq uint32, tag byte) []byte {
 	n := make([]byte, 12)
 	binary.BigEndian.PutUint32(n[0:4], tid)
 	binary.BigEndian.PutUint32(n[4:8], seq)
@@ -642,18 +809,44 @@ func p2pNonce(tid uint32, seq uint32, tag byte) []byte {
 	return n
 }
 
-func (p *P2P) makeFrame(typ byte, tid, seq uint32, payload []byte) []byte {
+// bumpCounterLocked 递增 32 位 nonce 计数器；回绕前永久锁死，绝不重用旧 nonce。
+func bumpCounterLocked(ctr *uint32, dead *bool) (uint32, bool) {
+	if *dead || *ctr == ^uint32(0) {
+		*dead = true
+		return 0, false
+	}
+	*ctr++
+	return *ctr, true
+}
+
+func (p *P2P) nextTID() (uint32, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v, ok := bumpCounterLocked(&p.tidCtr, &p.nonceDead)
+	if !ok {
+		return 0, errP2PBadFrame
+	}
+	return v, nil
+}
+
+func (p *P2P) makeFrame(typ byte, tid, seq uint32, payload []byte) ([]byte, error) {
+	if !p.confirmed.Load() || p.sendAEAD == nil {
+		return nil, errP2PAuth
+	}
 	nonceSeq := seq
 	if typ == p2pTypeAck {
 		// ACK 的确认号可能重复（重发确认），nonce 必须用独立自增序号防止 nonce 复用；
 		// 自增序号写进帧头 seq 字段（openFrame 用它派生 nonce），真正的确认号放进加密 payload。
 		p.mu.Lock()
-		p.ackCtr++
-		nonceSeq = p.ackCtr
+		v, ok := bumpCounterLocked(&p.ackCtr, &p.nonceDead)
 		p.mu.Unlock()
-		var v [4]byte
-		binary.BigEndian.PutUint32(v[:], seq)
-		payload = append(v[:], payload...)
+		if !ok {
+			return nil, errP2PBadFrame
+		}
+		nonceSeq = v
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], seq)
+		payload = append(b[:], payload...)
 	}
 	var aad [13]byte
 	binary.BigEndian.PutUint32(aad[0:4], p2pMagic)
@@ -661,9 +854,8 @@ func (p *P2P) makeFrame(typ byte, tid, seq uint32, payload []byte) []byte {
 	binary.BigEndian.PutUint32(aad[5:9], tid)
 	binary.BigEndian.PutUint32(aad[9:13], nonceSeq)
 	out := append([]byte(nil), aad[:]...)
-	nonce := p2pNonce(tid, nonceSeq, typ)
-	out = append(out, p.sendAEAD.Seal(nil, nonce, payload, aad[:])...)
-	return out
+	out = p.sendAEAD.Seal(out, p2pNonce(tid, nonceSeq, typ), payload, aad[:])
+	return out, nil
 }
 
 func (p *P2P) openFrame(b []byte) (typ byte, tid, seq uint32, payload []byte, err error) {
@@ -673,6 +865,9 @@ func (p *P2P) openFrame(b []byte) (typ byte, tid, seq uint32, payload []byte, er
 	typ = b[4]
 	tid = binary.BigEndian.Uint32(b[5:9])
 	seq = binary.BigEndian.Uint32(b[9:13])
+	if !p.confirmed.Load() || p.recvAEAD == nil {
+		return 0, 0, 0, nil, errP2PAuth
+	}
 	payload, err = p.recvAEAD.Open(nil, p2pNonce(tid, seq, typ), b[13:], b[:13])
 	if err != nil {
 		return 0, 0, 0, nil, errP2PAuth
@@ -681,7 +876,14 @@ func (p *P2P) openFrame(b []byte) (typ byte, tid, seq uint32, payload []byte, er
 }
 
 func (p *P2P) sendTo(ua *net.UDPAddr, typ byte, tid, seq uint32, payload []byte) error {
-	_, err := p.conn.WriteToUDP(p.makeFrame(typ, tid, seq, payload), ua)
+	frame, err := p.makeFrame(typ, tid, seq, payload)
+	if err != nil {
+		return err
+	}
+	if ua == nil {
+		return errP2PTimeout
+	}
+	_, err = p.conn.WriteToUDP(frame, ua)
 	return err
 }
 
@@ -743,9 +945,10 @@ func (p *P2P) sendStreamGeneric(totalLen int64, total uint32, readChunk func(sq 
 	if ua == nil {
 		return errP2PTimeout
 	}
-	tidB := make([]byte, 4)
-	_, _ = rand.Read(tidB)
-	tid := binary.BigEndian.Uint32(tidB)
+	tid, err := p.nextTID()
+	if err != nil {
+		return err
+	}
 	meta := make([]byte, 0, 20)
 	tid8 := make([]byte, 8)
 	binary.BigEndian.PutUint64(tid8, uint64(tid))

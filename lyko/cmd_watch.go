@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// `agctl watch`：阻塞等待新 agent 上线（AI 后台挂起用）。
+// `agctl watch`：阻塞等待新 agent 上线（自动化脚本后台挂起用）。
 // 每上线一台就输出一行 JSON（含 inline 的 --exec 执行结果），达到 --count 或 --timeout 退出。
 // 设 AGCTL_WEBHOOK 时同时向该 URL POST 一条上线提醒（企微机器人 URL 自动转成 text 格式）。
 
@@ -65,7 +65,7 @@ func runWatch(o *options, jsonOut bool) int {
 		watchGateDec = evaluateExec(o.watchExec)
 		watchDecision = enforceGateCLI(watchGateDec, o.agent, o, jsonOut, activeAudit)
 	}
-	c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok)
+	c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 	if err != nil {
 		failOut(jsonOut, exitNoAgent, "dial: "+err.Error(), "")
 	}
@@ -105,7 +105,7 @@ func runWatch(o *options, jsonOut bool) int {
 		case m, ok := <-c.msgCh:
 			timer.Stop()
 			if !ok {
-				nc, derr := dial(o.urls, o.ips, o.user, o.pass, o.tok)
+				nc, derr := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 				if derr != nil {
 					if jsonOut {
 						emit(errOut{OK: false, Error: "watch disconnected: " + derr.Error()})

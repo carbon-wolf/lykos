@@ -17,7 +17,7 @@ jobs:
       - name: Vet (Linux packages)
         run: go vet ./common ./lyko ./lykohub
       - name: Test (Linux packages)
-        run: go test -count=1 ./common ./lyko ./lykohub
+        run: go test -race -count=1 ./common ./lyko ./lykohub
       - name: Cross-compile matrix
         run: |
           set -e
@@ -41,6 +41,6 @@ jobs:
       - name: Vet (all packages)
         run: go vet ./...
       - name: Test (all packages)
-        run: go test -count=1 ./...
+        run: go test -race -count=1 ./...
       - name: Build (all packages)
         run: go build ./...

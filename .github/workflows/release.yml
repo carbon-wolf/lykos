@@ -19,7 +19,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run tests
-        run: go test -count=1 ./common ./lyko ./lykohub
+        run: go test -race -count=1 ./common ./lyko ./lykohub
 
       - name: Build release binaries
         run: |

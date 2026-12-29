@@ -238,8 +238,12 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 	_, _ = rand.Read(rnd[:])
 	id := c.nextID("pp") + hex.EncodeToString(rnd[:])
 	// 先订阅再发 init，避免 agent 秒回 ack/cand 时因未订阅而被路由层丢弃（导致误报 e40）
+	m1, herr := p.StartHandshake()
+	if herr != nil {
+		return p2pRes{}, errors.New("p2p-handshake-init")
+	}
 	sigCh := c.subscribe(id)
-	c.send(op.msg(agentID, id, "init", string(p.Pub())))
+	c.send(op.msg(agentID, id, "init", string(m1)))
 	keep := false
 	defer func() {
 		if !keep {
@@ -263,10 +267,15 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 			timer.Stop()
 			switch m.Cmd {
 			case "ack":
-				if e := p.Derive([]byte(m.D)); e != nil {
+				if derived {
+					break // 重复 ack：握手已完成，忽略
+				}
+				m3, e := p.HandshakeStep([]byte(m.D))
+				if e != nil {
 					return p2pRes{}, errP2PFallback
 				}
 				derived = true
+				c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "confirm", D: string(m3)})
 			case "cand":
 				agentCands = wa.DecodeCands([]byte(m.D))
 			case "err":

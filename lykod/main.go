@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"flag"
@@ -27,8 +26,8 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/gorilla/websocket"
 	wa "github.com/carbon-wolf/lykos/common"
+	"github.com/gorilla/websocket"
 )
 
 const agentVer = "3.0"
@@ -348,7 +347,6 @@ type upload struct {
 
 type agent struct {
 	conn     *websocket.Conn
-	enc      *wa.Session
 	mu       sync.Mutex
 	shells   map[string]*exec.Cmd
 	shellIn  map[string]io.WriteCloser
@@ -375,12 +373,11 @@ func (a *agent) stunServer() string {
 func (a *agent) send(m *wa.Msg) {
 	b := wa.EncodeMsg(m)
 	a.mu.Lock()
-	conn, hi, lo, wd, enc := a.conn, a.hiQ, a.loQ, a.wDone, a.enc
+	conn, hi, lo, wd := a.conn, a.hiQ, a.loQ, a.wDone
 	a.mu.Unlock()
 	if conn == nil || wd == nil {
 		return
 	}
-	_ = enc // Seal 在唯一写协程 runWriter 里做，保证序号与写出顺序严格一致
 	// 文件流（fbegin/fchunk/fend）与 vframe/pfdata 大数据走同一个 FIFO 低优先级队列，
 	// 否则 fend 走 hiQ 会插队到 fchunk 前面导致接收方校验失败；其余控制信令走 hiQ。
 	q := hi
@@ -393,11 +390,8 @@ func (a *agent) send(m *wa.Msg) {
 	}
 }
 
-func runWriter(c *websocket.Conn, hi, lo chan []byte, done chan struct{}, enc *wa.Session) {
+func runWriter(c *websocket.Conn, hi, lo chan []byte, done chan struct{}) {
 	write := func(b []byte) bool {
-		if enc != nil {
-			b = enc.Seal(b)
-		}
 		_ = c.SetWriteDeadline(time.Now().Add(20 * time.Second))
 		return c.WriteMessage(websocket.BinaryMessage, b) == nil
 	}
@@ -611,20 +605,27 @@ func makeHeader(user, pass, tokKey, role string) http.Header {
 	return h
 }
 
-// dialWS 逐个尝试入口：每个 URL 先直连各 IP（跳过证书校验，SNI 仍是域名），再走域名。
-// 每次尝试都用新的令牌（nonce 一次性，不能复用）。
-func dialWS(urls []string, user, pass, tokKey string, ips []string) (*websocket.Conn, *wa.Session, error) {
-	priv, pub, kerr := wa.GenerateKeyPair()
-	if kerr != nil {
-		return nil, nil, kerr
+// dialWS 逐个尝试入口：每个 URL 先直连各 IP（SNI 仍是 URL 中的域名，证书按域名校验），再走域名。
+// 每次尝试都用新的令牌（nonce 一次性，不能复用）。默认校验服务端证书（系统根证书或 caFile）。
+func dialWS(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) (*websocket.Conn, error) {
+	for _, u := range urls {
+		if err := wa.ValidateHubURL(u, insecure); err != nil {
+			return nil, err
+		}
+	}
+	tlsCfg, terr := wa.ClientTLSConfig(caFile, insecure)
+	if terr != nil {
+		return nil, terr
+	}
+	if insecure {
+		log.Printf("WARNING: hub certificate verification disabled (-insecure / LYKOD_INSECURE)")
 	}
 	hdr := makeHeader(user, pass, tokKey, "agent")
-	hdr.Set("X-CT-Pub", base64.StdEncoding.EncodeToString(pub))
 
 	mk := func(ip string) *websocket.Dialer {
 		d := &websocket.Dialer{
 			HandshakeTimeout: 12 * time.Second,
-			TLSClientConfig:  &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig:  tlsCfg,
 		}
 		if ip != "" {
 			d.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -638,37 +639,18 @@ func dialWS(urls []string, user, pass, tokKey string, ips []string) (*websocket.
 		}
 		return d
 	}
-	// 信封密钥交换：连上后先收服务端的 32 字节裸公钥帧，再开始加密业务帧。
-	finish := func(c *websocket.Conn) (*websocket.Conn, *wa.Session, error) {
-		_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
-		mt, msg, err := c.ReadMessage()
-		if err != nil {
-			_ = c.Close()
-			return nil, nil, err
-		}
-		if mt != websocket.BinaryMessage || len(msg) != 32 {
-			_ = c.Close()
-			return nil, nil, errors.New("bad envelope handshake")
-		}
-		sess, serr := wa.NewSession(priv, msg, pub, false)
-		if serr != nil {
-			_ = c.Close()
-			return nil, nil, serr
-		}
-		return c, sess, nil
-	}
 
 	var lastErr error
 	for _, u := range urls {
 		for _, ip := range ips {
 			if c, _, err := mk(ip).Dial(u, hdr); err == nil {
-				return finish(c)
+				return c, nil
 			} else {
 				lastErr = err
 			}
 		}
 		if c, _, err := mk("").Dial(u, hdr); err == nil {
-			return finish(c)
+			return c, nil
 		} else {
 			lastErr = err
 		}
@@ -676,7 +658,7 @@ func dialWS(urls []string, user, pass, tokKey string, ips []string) (*websocket.
 	if lastErr == nil {
 		lastErr = errors.New("no endpoint")
 	}
-	return nil, nil, lastErr
+	return nil, lastErr
 }
 
 // startKeepalive 启动心跳：每 25s 发 ping，任何 pong 都会把读超时推到 75s 之后。
@@ -708,8 +690,8 @@ func startKeepalive(c *websocket.Conn) func() {
 	return func() { close(done) }
 }
 
-func (a *agent) run(urls []string, user, pass, tokKey string, ips []string) error {
-	c, sess, err := dialWS(urls, user, pass, tokKey, ips)
+func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure bool, ips []string) error {
+	c, err := dialWS(urls, ips, user, pass, tokKey, caFile, insecure)
 	if err != nil {
 		return err
 	}
@@ -718,17 +700,15 @@ func (a *agent) run(urls []string, user, pass, tokKey string, ips []string) erro
 	hiQ := make(chan []byte, 512)
 	loQ := make(chan []byte, 256)
 	wDone := make(chan struct{})
-	go runWriter(c, hiQ, loQ, wDone, sess)
+	go runWriter(c, hiQ, loQ, wDone)
 	a.mu.Lock()
 	a.conn = c
-	a.enc = sess
 	a.hiQ, a.loQ, a.wDone = hiQ, loQ, wDone
 	a.mu.Unlock()
 	defer func() {
 		close(wDone)
 		a.mu.Lock()
 		a.conn = nil
-		a.enc = nil
 		a.hiQ, a.loQ, a.wDone = nil, nil, nil
 		execs := a.execs
 		shells := a.shells
@@ -764,12 +744,6 @@ func (a *agent) run(urls []string, user, pass, tokKey string, ips []string) erro
 			return err
 		}
 		_ = c.SetReadDeadline(time.Now().Add(75 * time.Second))
-		if sess != nil {
-			data, err = sess.Open(data)
-			if err != nil {
-				return err
-			}
-		}
 		if m, derr := wa.DecodeMsg(data); derr == nil {
 			a.handle(m)
 		}
@@ -800,7 +774,15 @@ func main() {
 	flag.Bool("no-elevate", false, "deprecated no-op (elevation is opt-in)")
 	ttl := flag.Duration("ttl", 0, "optional auto-exit duration")
 	idFlag := flag.String("id", "", "agent ID (default: hostname)")
+	caCert := flag.String("ca-cert", "", "PEM file with hub certificate / private CA (default: system roots)")
+	insecure := flag.Bool("insecure", false, "explicitly skip hub certificate verification and allow plaintext ws:// (debug only)")
 	flag.Parse()
+	insecureCLISet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "insecure" {
+			insecureCLISet = true
+		}
+	})
 
 	cfg, err := loadCfg(*cfgPath)
 	if err != nil {
@@ -830,6 +812,12 @@ func main() {
 		}
 		if !*readOnlyFlag && cfg.ReadOnly {
 			*readOnlyFlag = true
+		}
+		if *caCert == "" {
+			*caCert = cfg.CACert
+		}
+		if !insecureCLISet && cfg.Insecure {
+			*insecure = true
 		}
 	}
 
@@ -870,7 +858,7 @@ func main() {
 	backoff := 3 * time.Second
 	for {
 		connectedAt := time.Now()
-		err := a.run(urls, *user, *pass, *tok, ips)
+		err := a.run(urls, *user, *pass, *tok, *caCert, *insecure, ips)
 		if err != nil {
 			log.Printf("conn: %v (retry %s)", err, backoff)
 		}
