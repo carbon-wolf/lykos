@@ -733,6 +733,7 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 				mu.Unlock()
 				if r.OK {
 					// 保持远端 mtime 与本地一致，便于下次 --sync 命中
+					// chtimes 无回包（fire-and-forget），不带 ID，避免 hub 为每次同步新建一条短 TTL 路由
 					c.send(&wa.Msg{T: "chtimes", Agent: agentID, Path: j.remote, ModTime: j.mtime})
 				}
 			}

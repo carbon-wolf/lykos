@@ -236,7 +236,7 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 			if mt != websocket.TextMessage || v.opts.ViewOnly {
 				continue
 			}
-			v.c.send(&wa.Msg{T: "vin", Agent: v.aid, D: string(data)})
+			v.c.send(&wa.Msg{T: "vin", Agent: v.aid, ID: v.sessID, D: string(data)})
 		}
 		<-done
 		close(cl.out)

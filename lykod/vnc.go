@@ -77,6 +77,20 @@ func vncStopCurrent() {
 	}
 }
 
+// vncStopIfCurrent 在同一临界区内比较会话 ID 并摘除当前会话，避免比较与停止之间被新会话替换。
+func vncStopIfCurrent(id string) bool {
+	vncMu.Lock()
+	s := vncCur
+	if s == nil || id == "" || s.id != id {
+		vncMu.Unlock()
+		return false
+	}
+	vncCur = nil
+	vncMu.Unlock()
+	s.stopOnce.Do(func() { close(s.stop) })
+	return true
+}
+
 func (a *agent) handleVnc(m *wa.Msg) {
 	go a.doVnc(m)
 }
@@ -110,7 +124,8 @@ func (a *agent) doVnc(m *wa.Msg) {
 		a.send(&wa.Msg{T: "vnc", ID: m.ID, Cmd: "open", OK: true})
 		go a.vncLoop(s, params.Fps, params.Q, params.Scale)
 	case "stop":
-		vncStopCurrent()
+		// 原子比较并摘除：旧会话的 stop 不影响后来 start 的新会话
+		vncStopIfCurrent(m.ID)
 	case "refresh":
 		// 新查看器接入：请求下一拍强制发整帧（否则后接入者拿不到首帧内容）
 		vncMu.Lock()
@@ -333,11 +348,13 @@ func (a *agent) doVin(m *wa.Msg) {
 	vncMu.Lock()
 	s := vncCur
 	vncMu.Unlock()
-	if s != nil {
-		select {
-		case s.lastIn <- struct{}{}:
-		default:
-		}
+	// 只接受当前会话 ID 的输入事件，防止旧版/其它会话向当前桌面注入
+	if s == nil || m.ID == "" || m.ID != s.id {
+		return
+	}
+	select {
+	case s.lastIn <- struct{}{}:
+	default:
 	}
 	var ev struct {
 		T   string `json:"t"`

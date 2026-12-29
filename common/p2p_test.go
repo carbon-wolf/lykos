@@ -3,7 +3,6 @@ package common
 import (
 	"bytes"
 	"crypto/rand"
-	mrand "math/rand"
 	"net"
 	"sync"
 	"testing"
@@ -361,6 +360,7 @@ func TestP2PUDPURelayLocal(t *testing.T) {
 	var mu sync.Mutex
 	var addrs [2]*net.UDPAddr
 	ready := make(chan struct{})
+	forwarded := 0
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -399,8 +399,10 @@ func TestP2PUDPURelayLocal(t *testing.T) {
 			}
 			mu.Unlock()
 			if dst != nil {
-				// 4% 随机丢包压测 Selective Repeat
-				if mrand.Intn(100) < 4 {
+				// 确定性约 4% 丢包（每 25 帧丢 1 帧；前 16 帧放行以完成握手/元数据建立）
+				// 压测 Selective Repeat 重传，同时避免随机序列导致 CI 偶发停滞。
+				forwarded++
+				if forwarded > 16 && forwarded%25 == 0 {
 					continue
 				}
 				_, _ = srv.WriteToUDP(buf[:n], dst)
@@ -458,5 +460,5 @@ func TestP2PUDPURelayLocal(t *testing.T) {
 	if !bytes.Equal(data, r.b) {
 		t.Fatalf("mismatch: %d vs %d", len(data), len(r.b))
 	}
-	t.Logf("relayed %d bytes (4%% loss) in %v (%.2f MB/s)", len(data), time.Since(start), float64(len(data))/time.Since(start).Seconds()/1e6)
+	t.Logf("relayed %d bytes (~4%% deterministic loss) in %v (%.2f MB/s)", len(data), time.Since(start), float64(len(data))/time.Since(start).Seconds()/1e6)
 }

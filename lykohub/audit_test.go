@@ -41,10 +41,14 @@ func TestCtrlReadOnlyKeyAndMutationGuard(t *testing.T) {
 	if !ctrlMsgMutating(&wa.Msg{T: "put", Path: "a.txt"}) {
 		t.Fatal("put must be classified as mutating")
 	}
-	if !ctrlMsgMutating(&wa.Msg{T: "clip", Cmd: "set"}) {
+	// 线上协议里 clip 的操作类型在 D 字段（get/set），Cmd 承载写入文本。
+	if !ctrlMsgMutating(&wa.Msg{T: "clip", D: "set", Cmd: "secret"}) {
 		t.Fatal("clip set must be classified as mutating")
 	}
-	if ctrlMsgMutating(&wa.Msg{T: "clip", Cmd: "get"}) {
+	if !ctrlMsgMutating(&wa.Msg{T: "clip", Cmd: "set"}) {
+		t.Fatal("clip with unknown/missing D must be denied fail-closed")
+	}
+	if ctrlMsgMutating(&wa.Msg{T: "clip", D: "get"}) {
 		t.Fatal("clip get should be read-only")
 	}
 	if ctrlMsgMutating(&wa.Msg{T: "ls", Path: "."}) || ctrlMsgMutating(&wa.Msg{T: "sysinfo"}) {

@@ -465,7 +465,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		r.shellOn = true
-		r.shellID = "sh"
+		r.shellID = r.getC().nextID("sh")
 		r.getC().send(&wa.Msg{T: "shell_start", Agent: r.getC().cur, ID: r.shellID})
 		fmt.Fprintln(console, "(cmd shell; :quit / exit to leave)")
 	case "ls":

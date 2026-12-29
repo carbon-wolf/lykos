@@ -478,19 +478,10 @@ func safeAgentGo(where string, fn func()) {
 	}()
 }
 
+// isMutating 采用 fail-closed 只读白名单：未列入 common.ReadOnlyAllowed 的消息
+// （含未知类型、pf/vnc/pfdata/pfend、clip 写入、p2p 上传等）一律视为变更操作。
 func (a *agent) isMutating(m *wa.Msg) bool {
-	switch m.T {
-	case "exec", "exec_async", "shell_start", "sin",
-		"put", "tarput", "fchunk", "fend", "chtimes",
-		"update_stage", "update_apply", "elevate", "bye", "vin":
-		return true
-	case "clip":
-		return m.Cmd == "set"
-	case "p2p":
-		return m.Msg == "put"
-	default:
-		return false
-	}
+	return !wa.ReadOnlyAllowed(m)
 }
 
 func (a *agent) handle(m *wa.Msg) {
@@ -570,7 +561,7 @@ func (a *agent) handle(m *wa.Msg) {
 		a.handleVnc(m)
 	case "vin":
 		a.handleVin(m)
-	case "pf":
+	case "pf", "pfend":
 		a.handlePf(m)
 	case "pfdata":
 		a.handlePfData(m)
