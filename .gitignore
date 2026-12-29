@@ -1,0 +1,16 @@
+# Build outputs
+*.exe
+*.exe~
+*.linux
+/lyko-bin
+/lykod-bin
+/lykohub-bin
+
+# Local runtime configs & logs
+lykod.json
+lyko.json
+*.jsonl
+ROADMAP.md
+
+# Temporary transfer files
+*.part

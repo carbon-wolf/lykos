@@ -1,0 +1,401 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	wa "github.com/carbon-wolf/lykos/common"
+)
+
+// ---------- pf 端口转发（控制端） ----------
+// 三种模式：-L 本地端口→agent 拨目标；-R agent 监听→回连本地目标；-D 本地 SOCKS5。
+// 数据面：pfdata（≤48KB，Offset=发送累计序号），ACK 用 pf Cmd"ack"（Offset=累计已收字节），
+// 双向各 512KB 滑动窗口，TCP 语义不丢包。
+
+const pfCtlWindow = 512 * 1024
+
+type pfSpec struct {
+	Mode      string // "L" | "R" | "D"
+	LocalPort int    // L/D: 本地监听端口
+	BindAddr  string // R: agent 侧监听地址
+	Target    string // L: agent 侧目标 host:port；R: 本地目标 host:port
+}
+
+func parsePfSpec(mode, spec string) (pfSpec, error) {
+	parts := strings.Split(spec, ":")
+	switch mode {
+	case "L", "l":
+		// -L 本地端口:目标host:目标port
+		if len(parts) != 3 {
+			return pfSpec{}, fmt.Errorf("-L 格式应为 本地端口:host:端口，收到 %q", spec)
+		}
+		lp, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return pfSpec{}, fmt.Errorf("-L 端口无效: %v", err)
+		}
+		return pfSpec{Mode: "L", LocalPort: lp, Target: net.JoinHostPort(parts[1], parts[2])}, nil
+	case "R", "r":
+		// -R 远端绑定端口:本地host:本地port
+		if len(parts) != 3 {
+			return pfSpec{}, fmt.Errorf("-R 格式应为 远端端口:host:端口，收到 %q", spec)
+		}
+		rp, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return pfSpec{}, fmt.Errorf("-R 端口无效: %v", err)
+		}
+		return pfSpec{Mode: "R", BindAddr: "127.0.0.1:" + strconv.Itoa(rp), Target: net.JoinHostPort(parts[1], parts[2])}, nil
+	case "D", "d":
+		lp, err := strconv.Atoi(spec)
+		if err != nil {
+			return pfSpec{}, fmt.Errorf("-D 端口无效: %v", err)
+		}
+		return pfSpec{Mode: "D", LocalPort: lp}, nil
+	}
+	return pfSpec{}, fmt.Errorf("未知模式 %q", mode)
+}
+
+type pfSess struct {
+	c       *ctl
+	agentID string
+	specs   []pfSpec
+	stop    chan struct{}
+	stopOnce sync.Once
+
+	mu       sync.Mutex
+	listeners []net.Listener
+	lids     map[string]string // listenID -> 本地目标（R 模式）
+	statusFn func(msg string)
+}
+
+func newPfSess(c *ctl, aid string, specs []pfSpec) *pfSess {
+	return &pfSess{c: c, agentID: aid, specs: specs, stop: make(chan struct{}), lids: map[string]string{}}
+}
+
+func (s *pfSess) close() {
+	s.stopOnce.Do(func() {
+		close(s.stop)
+	})
+	s.mu.Lock()
+	lis := append([]net.Listener(nil), s.listeners...)
+	s.listeners = nil
+	s.mu.Unlock()
+	for _, l := range lis {
+		_ = l.Close()
+	}
+}
+
+// run 启动全部转发，阻塞直到 stop 或全部 listener 退出。
+func (s *pfSess) run(logf func(string, ...interface{})) error {
+	var wg sync.WaitGroup
+	errs := make(chan error, len(s.specs))
+	for _, sp := range s.specs {
+		switch sp.Mode {
+		case "L":
+			addr := "127.0.0.1:" + strconv.Itoa(sp.LocalPort)
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				errs <- fmt.Errorf("-L %d: %v", sp.LocalPort, err)
+				continue
+			}
+			s.mu.Lock()
+			s.listeners = append(s.listeners, l)
+			s.mu.Unlock()
+			logf("[pf -L] %s -> %s (agent %s)", addr, sp.Target, s.agentID)
+			wg.Add(1)
+			go func(l net.Listener, target string) {
+				defer wg.Done()
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						return
+					}
+					go s.forwardDial(conn, target)
+				}
+			}(l, sp.Target)
+		case "D":
+			addr := "127.0.0.1:" + strconv.Itoa(sp.LocalPort)
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				errs <- fmt.Errorf("-D %d: %v", sp.LocalPort, err)
+				continue
+			}
+			s.mu.Lock()
+			s.listeners = append(s.listeners, l)
+			s.mu.Unlock()
+			logf("[pf -D] SOCKS5 %s (via agent %s)", addr, s.agentID)
+			wg.Add(1)
+			go func(l net.Listener) {
+				defer wg.Done()
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						return
+					}
+					go s.serveSocks5(conn)
+				}
+			}(l)
+		case "R":
+			id := s.c.nextID("rfl")
+			ch := s.c.subscribe(id)
+			s.mu.Lock()
+			s.lids[id] = sp.Target
+			s.mu.Unlock()
+			s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rlisten", Path: sp.BindAddr})
+			logf("[pf -R] agent:%s -> %s (agent %s)", sp.BindAddr, sp.Target, s.agentID)
+			wg.Add(1)
+			go func(id, target string, ch chan wa.Msg) {
+				defer wg.Done()
+				defer s.c.unsubscribe(id)
+				for {
+					select {
+					case <-s.stop:
+						return
+					case m := <-ch:
+						switch m.Cmd {
+						case "open":
+							if !m.OK {
+								logf("[pf -R] listen failed: %s", m.Msg)
+								return
+							}
+						case "rconn":
+							// 子连接 ID 在 Path；先拨本地目标再入泵（订阅在 pumpConn 内做，
+							// agent 先发的 pfdata 会被 routeMsg 信箱缓存不丢）
+							child := m.Path
+							go func(child, target string) {
+								conn, err := net.DialTimeout("tcp", target, 8*time.Second)
+								if err != nil {
+									s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: child, Cmd: "rst"})
+									return
+								}
+								s.pumpConn(child, conn)
+							}(child, target)
+						}
+					}
+				}
+			}(id, sp.Target, ch)
+		}
+	}
+	// stop 时通知 agent 清理全部反向监听
+	defer func() {
+		s.mu.Lock()
+		for id := range s.lids {
+			s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rstop"})
+		}
+		s.lids = map[string]string{}
+		s.mu.Unlock()
+	}()
+	select {
+	case <-s.stop:
+	case err := <-errs:
+		return err
+	}
+	wg.Wait()
+	return nil
+}
+
+// forwardDial -L/-D：本地连接 → agent 拨目标
+func (s *pfSess) forwardDial(local net.Conn, target string) {
+	id := s.c.nextID("pfc")
+	ch := s.c.subscribe(id)
+	defer s.c.unsubscribe(id)
+	s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "dial", Path: target})
+	// 等 open
+	for {
+		select {
+		case m := <-ch:
+			if m.T == "pf" && m.Cmd == "open" {
+				if !m.OK {
+					_ = local.Close()
+					return
+				}
+				goto opened
+			}
+		case <-time.After(15 * time.Second):
+			_ = local.Close()
+			return
+		case <-s.stop:
+			_ = local.Close()
+			return
+		}
+	}
+opened:
+	defer local.Close()
+	s.pumpConnWith(id, local, ch)
+}
+
+// serveSocks5 最小 SOCKS5（无认证，仅 CONNECT）
+func (s *pfSess) serveSocks5(local net.Conn) {
+	defer local.Close()
+	_ = local.SetDeadline(time.Now().Add(30 * time.Second))
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(local, hdr); err != nil || hdr[0] != 5 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(local, methods); err != nil {
+		return
+	}
+	if _, err := local.Write([]byte{5, 0}); err != nil { // 无需认证
+		return
+	}
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(local, req); err != nil || req[1] != 1 { // 仅 CONNECT
+		return
+	}
+	var target string
+	switch req[3] {
+	case 1: // IPv4
+		b := make([]byte, 6)
+		if _, err := io.ReadFull(local, b); err != nil {
+			return
+		}
+		target = fmt.Sprintf("%d.%d.%d.%d:%d", b[0], b[1], b[2], b[3], binary.BigEndian.Uint16(b[4:]))
+	case 3: // 域名
+		l := make([]byte, 1)
+		if _, err := io.ReadFull(local, l); err != nil {
+			return
+		}
+		b := make([]byte, int(l[0])+2)
+		if _, err := io.ReadFull(local, b); err != nil {
+			return
+		}
+		target = net.JoinHostPort(string(b[:l[0]]), strconv.Itoa(int(binary.BigEndian.Uint16(b[l[0]:]))))
+	case 4: // IPv6
+		b := make([]byte, 18)
+		if _, err := io.ReadFull(local, b); err != nil {
+			return
+		}
+		ip := net.IP(b[:16])
+		target = net.JoinHostPort(ip.String(), strconv.Itoa(int(binary.BigEndian.Uint16(b[16:]))))
+	default:
+		return
+	}
+	// reply success
+	if _, err := local.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+	_ = local.SetDeadline(time.Time{})
+	s.forwardDial(local, target)
+}
+
+// pumpConn 用已订阅的 ch 驱动双向转发（open 握手已完成的连接）。
+func (s *pfSess) pumpConn(id string, conn net.Conn) {
+	ch := s.c.subscribe(id)
+	defer s.c.unsubscribe(id)
+	s.pumpConnWith(id, conn, ch)
+}
+
+func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	half := func() { closeOnce.Do(func() { close(done); _ = conn.Close() }) }
+
+	// down: agent pfdata → 本地 TCP；pf ack → 解除上行窗口
+	var acked int64 // 上行累计确认（atomic）
+	ackCh := make(chan struct{}, 1)
+	go func() {
+		defer half()
+		var total int64
+		for {
+			select {
+			case <-done:
+				return
+			case <-s.stop:
+				return
+			case m := <-ch:
+				switch m.T {
+				case "pfdata":
+					raw, err := base64.StdEncoding.DecodeString(m.D)
+					if err != nil {
+						return
+					}
+					_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+					if _, err := conn.Write(raw); err != nil {
+						s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "rst"})
+						return
+					}
+					total += int64(len(raw))
+					s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "ack", Offset: total})
+				case "pf":
+					if m.Cmd == "ack" {
+						if o := atomic.LoadInt64(&acked); m.Offset > o {
+							atomic.StoreInt64(&acked, m.Offset)
+						}
+						select {
+						case ackCh <- struct{}{}:
+						default:
+						}
+					}
+				case "pfend":
+					return // eof/rst 均按关闭处理（v1 全关闭语义）
+				}
+			}
+		}
+	}()
+
+	// up: 本地 TCP → agent pfdata（512KB 窗口背压）
+	go func() {
+		defer half()
+		buf := make([]byte, 48*1024)
+		var sent int64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				for {
+					if a := atomic.LoadInt64(&acked); a >= 0 && sent-a > pfCtlWindow {
+						select {
+						case <-ackCh:
+							continue
+						case <-done:
+							return
+						case <-time.After(90 * time.Second):
+							return
+						}
+					}
+					break
+				}
+				s.c.send(&wa.Msg{T: "pfdata", Agent: s.agentID, ID: id, Offset: sent, D: base64.StdEncoding.EncodeToString(buf[:n])})
+				sent += int64(n)
+			}
+			if err != nil {
+				if err == io.EOF {
+					s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "eof"})
+				} else {
+					s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "rst"})
+				}
+				return
+			}
+		}
+	}()
+
+	<-done
+}
+
+var errPfSpec = errors.New("bad pf spec")
+
+// pfSessionCleanup 附带导出给 REPL 使用
+func (s *pfSess) statusText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	parts := make([]string, 0, len(s.specs))
+	for _, sp := range s.specs {
+		switch sp.Mode {
+		case "L":
+			parts = append(parts, fmt.Sprintf("-L %d→%s", sp.LocalPort, sp.Target))
+		case "R":
+			parts = append(parts, fmt.Sprintf("-R %s→%s", sp.BindAddr, sp.Target))
+		case "D":
+			parts = append(parts, fmt.Sprintf("-D SOCKS5:%d", sp.LocalPort))
+		}
+	}
+	return strings.Join(parts, " ")
+}
