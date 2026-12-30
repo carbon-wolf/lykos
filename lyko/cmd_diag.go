@@ -76,9 +76,11 @@ func (c *ctl) waitAgent(id string, timeout time.Duration) (*wa.AgentInfo, error)
 	if a := c.agentByID(id); a != nil {
 		return a, nil
 	}
-	if id == "" && len(c.agents) > 0 {
-		a := c.agents[0]
-		return &a, nil
+	if id == "" {
+		if list := c.agentSnapshot(); len(list) > 0 {
+			a := list[0]
+			return &a, nil
+		}
 	}
 	tk := time.NewTicker(2 * time.Second)
 	defer tk.Stop()
@@ -93,13 +95,15 @@ func (c *ctl) waitAgent(id string, timeout time.Duration) (*wa.AgentInfo, error)
 		case m := <-c.agCh:
 
 			if m.T == "agents" {
-				c.agents = m.List
+				c.setAgents(m.List)
 				if a := c.agentByID(id); a != nil {
 					return a, nil
 				}
-				if id == "" && len(c.agents) > 0 {
-					a := c.agents[0]
-					return &a, nil
+				if id == "" {
+					if list := c.agentSnapshot(); len(list) > 0 {
+						a := list[0]
+						return &a, nil
+					}
 				}
 			}
 		case <-tk.C:
@@ -184,7 +188,7 @@ func (c *ctl) screenshot(agentID, outPath string, timeout time.Duration) (*shotO
 		case m := <-subCh:
 			// 消息来自专属订阅信箱
 			if m.T == "agents" {
-				c.agents = m.List
+				c.setAgents(m.List)
 				continue
 			}
 			if m.ID != id {

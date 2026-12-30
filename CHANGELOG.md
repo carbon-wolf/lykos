@@ -16,8 +16,11 @@
 - 一次性 `exec` 门禁按 `cmd.exe` 语义 fail-closed：单引号内的 `&`/`|`/`<`/`>`/`;`/`^` 与任意 `%`（含双引号内）转 Tier 1；`date` 仅允许 `/t`，`hostname`/`dmesg`/`journalctl`/`chcp` 仅无参，`nslookup` 仅带参；`ipconfig` 改为只读开关白名单（`/all`、`/allcompartments`、`/displaydns`、`/showclassid`）；`git`/`rg` 移出 Tier 0，`ifconfig` 移出 Tier 0，`uniq` 禁止输出文件参数，`sort`/`more`/`findstr`/`find` 无显式文件且无管道输入时转确认，`netsh` 仅首子命令 `show` 且拒绝脚本开关，`file` 选项与 `arp` 非列表形式转确认。
 - raw Shell 定位裁决落地：要求 stdin/stdout 均为真实交互 TTY 且非 `--json`（TTY 仅证明连接到终端，不证明操作者是人类，PTY 自动化仍可能满足）；必须显式执行 `shell --unsafe`（不再额外弹出 `Proceed? [y/N]` 提示，`--yes` 不能替代显式命令）；入场后撤除逐行 Tier 1 弹窗及 `cmd.exe` 续行/解释器正则拦截，除本地 `:quit`/`:clear` 等控制命令外，输入按原始空白（含空行）直接下发，不执行 `TrimSpace`；审计标记 `gateTier=raw`/`gateRule=unsafe-raw`/`decision=unsafe_send`。强制本地 JSONL 脱敏录制（落盘前按审计模式脱敏；录制失败立即中止会话并尝试发送 `shell_stop`，发送失败也尽力补发 `shell_stop`（失败信息记入审计）），保留 `shell_open`/`shell_close` 生命周期审计——包括录制/发送失败中止路径；远端 `err` 关闭会话与录制器，旧会话 `sout`/`shell_exit` 丢弃，引导进入后立即返回；录制目录无 Home 时拒绝进入、不回退 CWD，Unix 拒绝组/其他用户可访问的已有目录，Windows 明确继承目标目录 ACL 且不设置/校验 DACL。
 - 新增硬禁开关：`lykod -no-shell` / 配置 `allowShell: false`（环境变量 `LYKOD_ALLOW_SHELL=false`）只拒绝 `shell_start`/`sin`，不影响受控 `exec`；`lykohub -disable-shell` 全局拒绝 `shell_start`/`sin`/`shell_stop` 并返回错误；`lykod -read-only` 与 hub `ctrl-ro` 维持全禁。
+- UDP 中继控制帧升级：`JOIN` 从 22 字节扩展为 54 字节（附 32 字节票据），旧客户端走中继会在约 3×5 秒超时后回退 WSS，新客户端连旧 hub 约 5 秒后回退；升级顺序建议先 hub 后客户端。
+- UDP 中继 `JOIN` 强制短期 HMAC 票据鉴权：票据由 `lykohub` 用 `relaySecret`（`-relay-secret` / `LYKOHUB_RELAY_SECRET`，未配置则每次启动随机生成）签发，有效期 2 分钟并绑定 room 与 side，经控制面 `p2p relay` 信令下发（控制端收到 `p2p relay_ticket`，节点随 `relay` 原文字段 `State` 下发）；`JOIN` 扩展为 54 字节（22 + 32 字节票据），伪造/过期/篡改/错绑的 `JOIN` 直接丢弃。中继数据面新增单房间与全局字节令牌桶（默认 8 MiB/s、32 MiB/s），继续保留 512 房间上限与控制报文 IP 限速。
 
 ### Added
 
-- `docs/SECURITY_MODEL.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、issue / PR 模板与 Dependabot 配置。
+- `docs/SECURITY_MODEL.md`、`SECURITY.md`、`CONTRIBUTING.md`、issue / PR 模板与 Dependabot 配置。
 - TLS 校验、P2P 握手篡改、nonce 计数器、回环判定、hub 定向路由隔离（串流、迟到回包跨代隔离、pf 子连接令牌与 open/ack、rconn 绑定失败关闭、rconn 属主投递失败清理、空 Path 复位、Path 遮蔽、rlisten 复用非 PF 路由拒绝、子连接命名空间隔离、失败路径释放、vin 跨端注入、多 VNC start 后旧会话隔离与旧版无 ID vin 解析、空 ID 会话消息拒绝、vnc stop/refresh 归属与类型、p2p 后续消息归属、重复 ID、按创建顺序配额淘汰、单次应答释放、超长 ID/Agent、断线清理、慢消费者、并发分块传输、TTL、转发失败回滚与离线错误）、ctrl-ro 只读白名单拦截与只读放行（`common.ReadOnlyAllowed` 包级单测）、父 PF 隐式移除 rstop 与 TTL 过期/断线级联复位、批量通知不触发慢消费者、复用路由快速失败回包释放与发送失败回滚、`lykod` VNC 输入/停止会话校验、只读节点 `pf`/`pfdata`/`vnc`/`clip` 无副作用拒绝、`pf`/`pfend` 复位关闭子连接等回归测试。
+- UDP 中继票据/限流回归测试：伪造、篡改、过期、错绑 room/side、旧 22 字节 `JOIN`、空密钥与超长/截断票据均被拒；单房间与全局限流、房间上限；hub `p2p relay` 会话向控制端/节点签发并下发可校验票据。

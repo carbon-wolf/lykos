@@ -87,11 +87,16 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o lykod.exe ./lyk
   -tls-host hub.example.com -keysfile /etc/lykohub/keys -stun 0.0.0.0:3478
 ```
 
+UDP 中继 `JOIN` 需要携带由 hub 经控制面签发的 2 分钟 HMAC 票据；签名密钥默认每次启动随机生成，也可用 `-relay-secret <hex>`（或环境变量 `LYKOHUB_RELAY_SECRET`，至少 16 字节）显式指定，单机部署无需配置。
+
 控制面使用标准 TLS 1.3。`-tls-selfsign-out` 指定的证书（及同目录 `<path>.key` 私钥）会持久化并在重启后复用；省略该参数则仅在内存中生成临时证书。未配置任何 TLS 参数时，`lykohub` 仅允许在回环地址上以明文 ws 监听（并打印警告），监听其他地址必须显式传入 `-allow-plaintext`。
 
 `lykohub -disable-shell` 会在服务端全局拒绝交互 Shell 消息（`shell_start`/`sin`/`shell_stop`），不影响受控 `exec`、文件传输与只读操作。
 
 `lyko` 与 `lykod` 默认使用系统根证书校验 `wss://` 服务端，拒绝明文 `ws://`；私有 CA 或自签证书通过 `--ca-cert` 指定（`lyko generate` 会把当前 `--ca-cert` 写入生成的节点配置）；`--insecure` 仅用于显式调试（同时允许明文 ws，且不能与 `--ca-cert` 同时使用）。若前置 nginx / CDN，必须使用 L4 TCP 透传，不要在前置代理上终结 TLS。
+
+UDP 中继控制帧自 0.5.3 起升级：`JOIN` 为 54 字节（22 字节头 + 32 字节短期 HMAC 票据），旧版 22 字节 `JOIN` 会被新 hub 丢弃。
+升级时请先升级 `lykohub`，再升级 `lyko`/`lykod`；混合版本下旧客户端走中继会等待约 3×5 秒超时后回退到 WSS，新客户端连旧 hub 约 5 秒后回退。
 
 `keysfile` 每行格式为 `<hexkey> <role> <label>`，支持的角色：
 

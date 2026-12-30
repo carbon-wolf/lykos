@@ -368,11 +368,11 @@ func TestP2PUDPURelayLocal(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if n == relayCtrlSize && buf[0] == 'W' && buf[4] == relayCmdJoin {
+			if n == RelayJoinSize && string(buf[0:4]) == RelayMagic && buf[4] == RelayCmdJoin {
 				side := int(buf[21]) - 1
-				ack := make([]byte, relayCtrlSize)
+				ack := make([]byte, RelayCtrlSize)
 				copy(ack, buf[:21])
-				ack[4] = relayCmdJoinAck
+				ack[4] = RelayCmdJoinAck
 				mu.Lock()
 				addrs[side] = from
 				if addrs[0] != nil && addrs[1] != nil {
@@ -423,10 +423,14 @@ func TestP2PUDPURelayLocal(t *testing.T) {
 	handshakeP2P(t, a, b)
 	srvAddr := net.JoinHostPort(hostIP.String(), itoa(srv.LocalAddr().(*net.UDPAddr).Port))
 	a.InitBps = 4 * 1024 * 1024
-	if err := a.SetupRelay(srvAddr, roomID, 1); err != nil {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	exp := time.Now().Add(RelayTicketTTL)
+	ticketA := SignRelayTicket(secret, roomID, 1, exp)
+	ticketB := SignRelayTicket(secret, roomID, 2, exp)
+	if err := a.SetupRelay(srvAddr, roomID, 1, ticketA); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.SetupRelay(srvAddr, roomID, 2); err != nil {
+	if err := b.SetupRelay(srvAddr, roomID, 2, ticketB); err != nil {
 		t.Fatal(err)
 	}
 	bJoin := make(chan error, 1)

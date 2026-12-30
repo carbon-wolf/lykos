@@ -92,7 +92,7 @@ func TestSendFailureAttemptsShellStopAndAuditsFailure(t *testing.T) {
 
 func TestHandleShellLineAgentOfflineClosesWithAgentOfflineReason(t *testing.T) {
 	h := newShellHarness(t, strings.NewReader(""))
-	h.c.agents = nil
+	h.c.setAgents(nil)
 
 	h.r.handleShellLine("whoami")
 
@@ -129,5 +129,35 @@ func TestReplExitStopsRemoteRawShell(t *testing.T) {
 	entries := h.auditEntries(t)
 	if len(entries) != 1 || entries[0].Action != "shell_close" || entries[0].Decision != "repl_exit" || !entries[0].OK {
 		t.Fatalf("unexpected REPL exit audit: %+v", entries)
+	}
+}
+
+func TestHandleShellLineWithoutRecorderStopFailureAudited(t *testing.T) {
+	h := newShellHarness(t, strings.NewReader(""))
+	rec := h.r.shellRec
+	_ = rec.close("test_replaced", "test replaced")
+	h.r.shellRec = nil
+	if err := h.client.Close(); err != nil {
+		t.Fatalf("close test websocket: %v", err)
+	}
+
+	h.r.handleShellLine("whoami")
+
+	if h.r.shellOn {
+		t.Fatal("missing recorder must end the raw shell session")
+	}
+	entries := h.auditEntries(t)
+	if len(entries) != 2 {
+		t.Fatalf("expected exec error + shell_close audit entries, got %d: %+v", len(entries), entries)
+	}
+	e := entries[0]
+	if e.Source != replShellAuditSource || e.Decision != "error" || e.OK {
+		t.Fatalf("unexpected missing-recorder audit: %+v", e)
+	}
+	if !strings.Contains(e.Error, "shell_stop send failed") {
+		t.Fatalf("stop failure branch not recorded in audit error: %+v", e)
+	}
+	if c := entries[1]; c.Action != "shell_close" || c.Decision != "record_error" || !c.OK || c.Session != "sh-test-1" {
+		t.Fatalf("missing-recorder shell_close audit wrong: %+v", c)
 	}
 }

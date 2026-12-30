@@ -51,7 +51,7 @@ func runP2PDiag(o *options, jsonOut bool) int {
 		case m := <-subCh:
 
 			if m.T == "agents" {
-				c.agents = m.List
+				c.setAgents(m.List)
 				continue
 			}
 			if m.T != "p2p" || m.ID != id {

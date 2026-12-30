@@ -65,7 +65,7 @@ func (c *ctl) doExecJSON(agentID, cmd string, timeout time.Duration, maxOut int)
 				// 单通道消息
 			}
 			if m.T == "agents" {
-				c.agents = m.List
+				c.setAgents(m.List)
 				continue
 			}
 			switch m.T {

@@ -355,28 +355,63 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 	}
 }
 
+// waitRelayTicket 向 hub 申请当前房间的短期 UDP 中继票据，并等待 hub 经 p2p 信令回复。
+func (c *ctl) waitRelayTicket(agentID, id, room, relayAddr string, sig <-chan wa.Msg) (string, error) {
+	if err := c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "relay", D: room, E: relayAddr}); err != nil {
+		return "", err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case m, ok := <-sig:
+			if !ok {
+				return "", errors.New("connection closed")
+			}
+			if m.T == "err" {
+				return "", errors.New(m.Msg)
+			}
+			if m.T == "p2p" && m.Cmd == "relay_ticket" {
+				if len(m.D) != wa.RelayTicketSize {
+					return "", errors.New("relay-ticket-invalid")
+				}
+				return m.D, nil
+			}
+		case <-c.doneCh:
+			return "", errors.New("connection closed")
+		case <-timer.C:
+			return "", errors.New("relay-ticket-timeout")
+		}
+	}
+}
+
 func (c *ctl) p2pSwitchRelay(p *wa.P2P, agentID, id string, op p2pOp, sig <-chan wa.Msg, transfer func(p *wa.P2P, sig <-chan wa.Msg, mode string) (p2pRes, error)) (p2pRes, error) {
 	room := make([]byte, 16)
 	_, _ = rand.Read(room)
 	relayAddr := relayServerAddr()
-	sendSwitch := func() {
-		c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "relay", D: string(room), E: relayAddr})
-	}
-	sendSwitch()
 	p.CancelPunch()
 
-	if err := p.SetupRelay(relayAddr, room, 1); err != nil {
-		return p2pRes{}, fmt.Errorf("relay-setup: %v", err)
-	}
+	setup := false
+	var lastErr error = errors.New("relay-join-timeout")
 	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			sendSwitch()
+		ticket, err := c.waitRelayTicket(agentID, id, string(room), relayAddr, sig)
+		if err != nil {
+			return p2pRes{}, err
+		}
+		if !setup {
+			if err := p.SetupRelay(relayAddr, room, 1, ticket); err != nil {
+				return p2pRes{}, fmt.Errorf("relay-setup: %v", err)
+			}
+			setup = true
+		} else if err := p.UpdateRelayTicket(ticket); err != nil {
+			return p2pRes{}, fmt.Errorf("relay-ticket: %v", err)
 		}
 		if err := p.JoinRelay(5 * time.Second); err == nil {
 			return transfer(p, sig, "udp-relay")
 		}
+		lastErr = errors.New("relay-join-timeout")
 	}
-	return p2pRes{}, errors.New("relay-join-timeout")
+	return p2pRes{}, lastErr
 }
 
 // waitStreamDone 并发执行数据流并等待 agent 的 done/err 信令（两者先后到达都处理，不丢 done）。

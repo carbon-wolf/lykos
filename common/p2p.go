@@ -241,6 +241,7 @@ type P2P struct {
 	relayAddr   *net.UDPAddr
 	room        [16]byte
 	side        byte
+	ticket      string
 	relayStop   chan struct{}
 	InitBps     float64 // 初始整形速率（字节/秒）；0 时按直连/中继自动选择
 	// 打洞诊断计数（只记录最近的来源地址，不记录内容）
@@ -299,27 +300,9 @@ func (p *P2P) Close() {
 	room := p.room
 	p.mu.Unlock()
 	if ra != nil {
-		_, _ = p.conn.WriteToUDP(p.relayCtrl(relayCmdLeave, room, 0), ra)
+		_, _ = p.conn.WriteToUDP(RelayLeavePacket(room), ra)
 	}
 	_ = p.conn.Close()
-}
-
-const (
-	relayCmdJoin    = 1
-	relayCmdJoinAck = 2
-	relayCmdLeave   = 3
-	relayCtrlSize   = 22
-)
-
-var relayMagic = [4]byte{'W', 'G', 'R', '1'}
-
-func (p *P2P) relayCtrl(cmd byte, room [16]byte, flag byte) []byte {
-	b := make([]byte, relayCtrlSize)
-	copy(b[0:4], relayMagic[:])
-	b[4] = cmd
-	copy(b[5:21], room[:])
-	b[21] = flag
-	return b
 }
 
 // CancelPunch 立即中止正在进行的 Punch（用于打洞未结束时提前切到 UDP 中继）。
@@ -338,24 +321,26 @@ func (p *P2P) CancelPunch() {
 }
 
 // SetupRelay 把对端地址切到 UDP 中继服务器，并启动周期 JOIN 保活 NAT 映射。
-func (p *P2P) SetupRelay(addr string, room []byte, side byte) error {
+// ticket 为 lykohub 经控制面签发的短期 HMAC 票据，随每次 JOIN 发送。
+func (p *P2P) SetupRelay(addr string, room []byte, side byte, ticket string) error {
 	ua, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return err
 	}
-	if len(room) != 16 {
+	if len(room) != 16 || len(ticket) != RelayTicketSize {
 		return errP2PBadFrame
 	}
 	p.mu.Lock()
 	copy(p.room[:], room[:16])
 	p.side = side
+	p.ticket = ticket
 	p.relayAddr = ua
 	p.peerAddr = ua
 	rstop := p.relayStop
 	p.mu.Unlock()
 
 	// 立即发一次 JOIN；后台每 3s 续期（NAT 映射保活）
-	join := p.relayCtrl(relayCmdJoin, p.room, side)
+	join := RelayJoinPacket(p.room, side, ticket)
 	_, _ = p.conn.WriteToUDP(join, ua)
 	go func() {
 		t := time.NewTicker(3 * time.Second)
@@ -365,10 +350,32 @@ func (p *P2P) SetupRelay(addr string, room []byte, side byte) error {
 			case <-rstop:
 				return
 			case <-t.C:
-				_, _ = p.conn.WriteToUDP(join, ua)
+				p.mu.Lock()
+				cur := RelayJoinPacket(p.room, p.side, p.ticket)
+				p.mu.Unlock()
+				_, _ = p.conn.WriteToUDP(cur, ua)
 			}
 		}
 	}()
+	return nil
+}
+
+// UpdateRelayTicket 在 JOIN 重试时换用新签发的票据并立即发送一次 JOIN。
+func (p *P2P) UpdateRelayTicket(ticket string) error {
+	if len(ticket) != RelayTicketSize {
+		return errP2PBadFrame
+	}
+	p.mu.Lock()
+	if p.relayAddr == nil {
+		p.mu.Unlock()
+		return errP2PBadFrame
+	}
+	p.ticket = ticket
+	ua := p.relayAddr
+	room := p.room
+	side := p.side
+	p.mu.Unlock()
+	_, _ = p.conn.WriteToUDP(RelayJoinPacket(room, side, ticket), ua)
 	return nil
 }
 
@@ -378,12 +385,13 @@ func (p *P2P) JoinRelay(timeout time.Duration) error {
 	ua := p.relayAddr
 	room := p.room
 	side := p.side
+	ticket := p.ticket
 	p.mu.Unlock()
-	if ua == nil {
+	if ua == nil || len(ticket) != RelayTicketSize {
 		return errP2PBadFrame
 	}
 	deadline := time.Now().Add(timeout)
-	join := p.relayCtrl(relayCmdJoin, room, side)
+	join := RelayJoinPacket(room, side, ticket)
 	buf := make([]byte, 1500)
 	for time.Now().Before(deadline) {
 		_, _ = p.conn.WriteToUDP(join, ua)
@@ -393,9 +401,8 @@ func (p *P2P) JoinRelay(timeout time.Duration) error {
 			if err != nil {
 				break
 			}
-			if n == relayCtrlSize && from.String() == ua.String() &&
-				buf[0] == relayMagic[0] && buf[1] == relayMagic[1] && buf[2] == relayMagic[2] && buf[3] == relayMagic[3] &&
-				buf[4] == relayCmdJoinAck {
+			if n == RelayCtrlSize && from.String() == ua.String() &&
+				string(buf[0:4]) == RelayMagic && buf[4] == RelayCmdJoinAck {
 				match := true
 				for i := 0; i < 16; i++ {
 					if buf[5+i] != room[i] {

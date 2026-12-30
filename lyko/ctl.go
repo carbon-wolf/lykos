@@ -331,6 +331,12 @@ func (c *ctl) awaitAgents(timeout time.Duration) []wa.AgentInfo {
 	}
 }
 
+func (c *ctl) setAgents(list []wa.AgentInfo) {
+	c.agMu.Lock()
+	c.agents = list
+	c.agMu.Unlock()
+}
+
 func (c *ctl) agentSnapshot() []wa.AgentInfo {
 	c.agMu.Lock()
 	defer c.agMu.Unlock()
@@ -338,11 +344,12 @@ func (c *ctl) agentSnapshot() []wa.AgentInfo {
 }
 
 func (c *ctl) ids() string {
-	if len(c.agents) == 0 {
+	list := c.agentSnapshot()
+	if len(list) == 0 {
 		return "none"
 	}
-	out := make([]string, 0, len(c.agents))
-	for _, a := range c.agents {
+	out := make([]string, 0, len(list))
+	for _, a := range list {
 		out = append(out, a.ID)
 	}
 	return strings.Join(out, ", ")
@@ -351,7 +358,6 @@ func (c *ctl) ids() string {
 // pickAgent 决定本次操作的目标 agent：显式指定优先，否则在仅有一台在线时自动选择。
 func (c *ctl) pickAgent(want string) (string, error) {
 	list := c.agentSnapshot()
-	c.agents = list
 	if want != "" {
 		for _, a := range list {
 			if a.ID == want {

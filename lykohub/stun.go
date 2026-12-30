@@ -7,9 +7,10 @@ import (
 )
 
 // startSTUN 在 addr 上启动 UDP 服务：同一端口同时提供标准 RFC 5389 STUN 与 UDP 数据中继（TURN-lite）。
-// STUN 报文：20+ 字节、type=0x0001、magic cookie=0x2112A442；中继控制包为固定 22 字节 'WGR1' 头；
-// 其余报文交给中继按来源地址做房间转发（未命中房间的报文直接丢弃）。
-func startSTUN(addr string) {
+// STUN 报文：20+ 字节、type=0x0001、magic cookie=0x2112A442；中继控制包为 'WGR1' 头
+// （JOIN 54 字节含 HMAC 票据，LEAVE/ACK 22 字节）；其余报文交给中继按来源地址做房间转发
+// （未命中房间的报文直接丢弃）。secret 用于校验 JOIN 票据。
+func startSTUN(addr string, secret []byte) {
 	ua, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		log.Printf("stun: bad addr %q: %v", addr, err)
@@ -22,7 +23,7 @@ func startSTUN(addr string) {
 	}
 	_ = c.SetReadBuffer(16 << 20)
 	_ = c.SetWriteBuffer(16 << 20)
-	rl := newUDPRelay()
+	rl := newUDPRelay(secret)
 	rl.conn = c
 	log.Printf("stun + udp-relay listening on %s", addr)
 	go func() {
@@ -38,7 +39,7 @@ func startSTUN(addr string) {
 				}
 				continue
 			}
-			if isRelayJoin(buf[:n]) {
+			if isRelayControl(buf[:n]) {
 				if rl.allowCtrl(ra) {
 					rl.handleCtrl(buf[:n], ra)
 				}
