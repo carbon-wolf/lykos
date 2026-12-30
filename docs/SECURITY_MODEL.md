@@ -38,7 +38,6 @@ lyko（控制端）  ──TLS 1.3 (WSS)──  lykohub（控制面）  ──TL
 - 终态消息（`exit`/`fend`/`shell_exit`/`pfend`/`pf rstop`/`vnc stop`/`p2p stop` 等）以及单次请求终态应答（`ls`/`stat`/`jobs`/`job`/`job_data`/`sysinfo`/`clip`/`pong`/`p2p diag`、`msg ok`、`err`、`pf open` 失败）会立即释放对应路由；`chtimes` 等无回包消息不携带 ID，不建路由。超过单控制端路由上限（4096）时按创建顺序淘汰该控制端最早创建的条目（而非按 TTL 或永久拒绝新请求）；控制端/节点断开清理其全部相关路由。
 - 路由键的 Agent ID（256 字节）、请求 ID（128 字节）与 pf 子连接 ID（256 字节）均有长度上限，防止只读凭据用超长 ID 消耗内存。
 
-
 ### 鉴权
 
 - 请求头 `X-CT-Token` 为一次性 HMAC-SHA256 令牌：`<unix 秒>-<随机 nonce>-<HMAC(key, "ts-nonce")>`，300 秒有效窗口，hub 侧维护 nonce 防重放缓存。
@@ -54,6 +53,7 @@ lyko（控制端）  ──TLS 1.3 (WSS)──  lykohub（控制面）  ──TL
 - 发起方收到响应方消息时立即校验确认 MAC，响应方收到发起方确认后握手才就绪；`HandshakeReady()` 之前拒绝收发加密帧。
 - 每个 UDP 帧使用由 `(tid, seq, type)` 决定的独立 nonce；`tid` 与 ACK 计数器到上限后永久锁死，不会回绕复用 nonce。
 - UDP 中继服务器只转发密文，不参与密钥派生。
+- UDP 中继 `JOIN` 必须携带由 `lykohub` 用 `relaySecret`（`-relay-secret` / `LYKOHUB_RELAY_SECRET`，未配置时启动随机生成）签发的短期 HMAC 票据（有效期 2 分钟，绑定 room 与 side，经已认证 TLS 控制面的 `p2p` 信令下发）；伪造、过期、篡改或错绑 room/side 的 `JOIN` 直接丢弃。中继另有限制：最多 512 个房间、按来源 IP 控制报文限速、单房间与全局带宽令牌桶（超限丢弃）。
 
 ## 安全门禁（`lyko`）
 
@@ -94,9 +94,8 @@ REPL 原始交互 Shell 是显式标为不安全的有状态入口，**不纳入
 
 ## 已知限制（当前版本）
 
-- 控制端断开时 hub 会清理其全部路由；pf 监听与子连接会收到 `rstop`/`rst` 通知，但不会主动通知节点终止该控制端发起的 shell 进程、VNC 采集或 P2P 会话；节点侧依赖自身空闲超时（如 VNC 约 10 分钟无输入）回收，必要时可用 `vnc start` 顶替或由同一节点重连后的新会话清理。
-- UDP 中继 `JOIN` 尚未强制短期 HMAC 票据鉴权，仅依赖随机 128 位房间号与房间/带宽上限。
 - `lykohub` 自身被攻陷时，攻击者可观察并篡改经过它的控制面流量（TLS 在 hub 终结）。
 - `--insecure` / `-allow-plaintext` 模式下不存在传输加密，仅应用于受控调试环境。
+- 控制端断开时 hub 会清理其全部路由；pf 监听与子连接会收到 `rstop`/`rst` 通知，但不会主动通知节点终止该控制端发起的 shell 进程、VNC 采集或 P2P 会话；节点侧依赖自身空闲超时（如 VNC 约 10 分钟无输入）回收，必要时可用 `vnc start` 顶替或由同一节点重连后的新会话清理。
 - 三层门禁是词法级控制，只用于一次性 `exec` 等入口，不是 Shell 沙箱；raw Shell 入场后没有逐行门禁，其状态、环境变量、解释器与脚本可执行任意命令。需要硬写保护时应启用 `lykod -read-only`，需要禁用交互 Shell 时应启用 `lykod -no-shell` / `allowShell: false` 或 `lykohub -disable-shell`。
 - raw Shell 会话录制目前仅保存在本机：脱敏依赖固定正则模式，不能保证覆盖所有敏感信息；类 Unix 依靠目录/文件权限保护，Windows 依赖录制目录继承 ACL 且不设置/校验 DACL；尚未实现静态加密、哈希链或远端防篡改托管，能读取该账户文件或主机的攻击者仍可读取或篡改录制。

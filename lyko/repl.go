@@ -235,7 +235,7 @@ func (r *replState) reconnect(manual bool) bool {
 		nc, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 		if err == nil {
 			r.setC(nc)
-			nc.agents = nc.awaitAgents(2 * time.Second)
+			nc.setAgents(nc.awaitAgents(2 * time.Second))
 			fmt.Fprintln(console, "[reconnected]")
 			r.ed.SetPrompt(r.prompt())
 			return true
@@ -254,7 +254,7 @@ func (r *replState) asyncMsg(m wa.Msg) {
 	c := r.getC()
 	switch m.T {
 	case "agents":
-		c.agents = m.List
+		c.setAgents(m.List)
 		if r.shellOn && c.agentByID(c.cur) == nil {
 			r.finishRawShellReport("agent_offline", "target agent went offline")
 			fmt.Fprintln(console, "\n[agent went offline; left shell]")
@@ -429,7 +429,7 @@ func (r *replState) handleLine(line string) {
 		r.runGuide()
 	case "nodes", "agents", "list":
 		c := r.getC()
-		c.agents = c.awaitAgents(2 * time.Second)
+		c.setAgents(c.awaitAgents(2 * time.Second))
 		r.printAgents()
 		r.ed.SetPrompt(r.prompt())
 	case "use":
@@ -441,7 +441,7 @@ func (r *replState) handleLine(line string) {
 			fmt.Fprintln(console, "no active target; use <id> first")
 			break
 		}
-		for _, a := range c.agents {
+		for _, a := range c.agentSnapshot() {
 			if a.ID == c.cur {
 				fmt.Fprintf(console, "id=%s user=%s host=%s arch=%s ver=%s elevated=%v integrity=%s adminGroup=%v elevType=%s\n",
 					a.ID, a.User, a.Host, a.Arch, a.Ver, a.Elevated, a.Integrity, a.AdminGroup, a.ElevationType)
@@ -983,7 +983,7 @@ func (r *replState) cmdUse(arg string) {
 		return
 	}
 	var hit []string
-	for _, a := range c.agents {
+	for _, a := range c.agentSnapshot() {
 		if a.ID == arg {
 			hit = []string{a.ID}
 			break
@@ -1008,29 +1008,30 @@ func (r *replState) cmdUse(arg string) {
 
 func (r *replState) ensureAgent() bool {
 	c := r.getC()
+	list := c.agentSnapshot()
 	if c.cur != "" {
 		if c.agentByID(c.cur) != nil {
 			return true
 		}
-		if len(c.agents) == 1 {
-			fmt.Fprintf(console, "(%s is offline; switched to %s)\n", c.cur, c.agents[0].ID)
-			c.cur = c.agents[0].ID
+		if len(list) == 1 {
+			fmt.Fprintf(console, "(%s is offline; switched to %s)\n", c.cur, list[0].ID)
+			c.cur = list[0].ID
 			r.ed.SetPrompt(r.prompt())
 			return true
 		}
-		if len(c.agents) == 0 {
+		if len(list) == 0 {
 			fmt.Fprintf(console, "%s is offline and no agent is online\n", c.cur)
 			return false
 		}
 		fmt.Fprintf(console, "%s is offline; pick one with: use <id>  (online: %s)\n", c.cur, c.ids())
 		return false
 	}
-	if len(c.agents) == 1 {
-		c.cur = c.agents[0].ID
+	if len(list) == 1 {
+		c.cur = list[0].ID
 		r.ed.SetPrompt(r.prompt())
 		return true
 	}
-	if len(c.agents) == 0 {
+	if len(list) == 0 {
 		fmt.Fprintln(console, "no agent online")
 		return false
 	}
@@ -1039,7 +1040,7 @@ func (r *replState) ensureAgent() bool {
 }
 
 func (r *replState) printAgents() {
-	list := r.getC().agents
+	list := r.getC().agentSnapshot()
 	if len(list) == 0 {
 		fmt.Fprintln(console, "(no agent online)")
 		return
@@ -1096,7 +1097,7 @@ func (r *replState) complete(buf []rune, cur int) ([]rune, int, []string) {
 		pool = replCommands
 	case before == "use":
 		c := r.getC()
-		for _, a := range c.agents {
+		for _, a := range c.agentSnapshot() {
 			pool = append(pool, a.ID)
 		}
 	case before == "revoke":
@@ -1270,7 +1271,7 @@ func (r *replState) watchCancel(agentID, execID string, timeout time.Duration) f
 func (c *ctl) dispatch(m wa.Msg) {
 	switch m.T {
 	case "agents":
-		c.agents = m.List
+		c.setAgents(m.List)
 	case "cancel_local":
 		// watchCancel 注入的本地取消标记，不打印
 	case "out":

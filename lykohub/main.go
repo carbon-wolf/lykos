@@ -242,6 +242,7 @@ type hub struct {
 	hasPfResets      atomic.Bool
 	pfFlushScheduled atomic.Bool
 	disableShell     bool
+	relaySecret      []byte
 }
 
 // pendingPfReset 是待发送给节点的 pf 控制通知（rconn 拒绝复位 / 父监听 rstop），
@@ -845,6 +846,16 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 	entryKey := e.key
 	h.mu.Unlock()
 
+	var relayTicketCtrl string
+	if m.T == "p2p" && m.Cmd == "relay" {
+		t1, t2, terr := h.issueRelayTickets(m.D, h.clock())
+		if terr != nil {
+			return terr
+		}
+		relayTicketCtrl = t1
+		out.State = t2
+	}
+
 	serr := tgt.send(&out)
 	if serr != nil {
 		h.mu.Lock()
@@ -859,6 +870,12 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 		}
 		h.mu.Unlock()
 		return fmt.Errorf("agent send failed: %v", serr)
+	}
+	if relayTicketCtrl != "" {
+		// 经控制面 p2p 信令把 side=1 票据发回控制端；绑定当前会话 ID。
+		if terr := p.send(&wa.Msg{T: "p2p", Agent: m.Agent, ID: m.ID, Cmd: "relay_ticket", D: relayTicketCtrl, E: m.E}); terr != nil {
+			return fmt.Errorf("%w: %v", errRelayTicketSend, terr)
+		}
 	}
 	if c.dropOldVNC {
 		h.mu.Lock()
@@ -1011,63 +1028,6 @@ func (h *hub) noteDropped(agentID, typ, id string) {
 	}
 	h.dropCount++
 	h.mu.Unlock()
-}
-
-// realClientIP resolves the client IP from reverse proxy headers or RemoteAddr.
-func realClientIP(r *http.Request) string {
-	clean := func(v string) (string, bool) {
-		if i := strings.IndexByte(v, ','); i >= 0 {
-			v = v[:i]
-		}
-		v = strings.TrimSpace(v)
-		if ip := net.ParseIP(v); ip != nil {
-			return ip.String(), true
-		}
-		return "", false
-	}
-	for _, h := range []string{"X-Real-IP", "X-Forwarded-For"} {
-		if v := r.Header.Get(h); v != "" {
-			if ip, ok := clean(v); ok {
-				return ip
-			}
-		}
-	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	return ip
-}
-
-// ctrlMsgMutating reports whether a controller message is disallowed for ctrl-ro.
-// Fail-closed: anything outside common.ReadOnlyAllowed (including unknown types)
-// is treated as mutating.
-func ctrlMsgMutating(m *wa.Msg) bool {
-	return !wa.ReadOnlyAllowed(m)
-}
-
-func auditSummaryForMsg(m *wa.Msg) string {
-	switch m.T {
-	case "exec", "exec_async":
-		return m.Cmd
-	case "get", "put", "ls", "stat", "tar", "tarput":
-		return m.Path
-	case "pf":
-		return m.Cmd + " " + m.Path
-	case "addkey", "revoke":
-		return m.Msg
-	default:
-		return m.Cmd
-	}
-}
-
-func shouldAuditCtrlMsg(t string) bool {
-	switch t {
-	case "exec", "exec_async", "kill", "job_kill", "shell_start", "shell_stop",
-		"get", "put", "tar", "tarput", "pf", "vnc",
-		"elevate", "update_stage", "update_apply", "bye",
-		"addkey", "revoke", "clip":
-		return true
-	default:
-		return false
-	}
 }
 
 // addAgent 注册 agent。若 base 已被占用（比如同一个 exe 跑了两份，默认 id 都是主机名），
@@ -1357,6 +1317,10 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 				}
 				if ferr := h.forwardCtrlMsg(p, m); ferr != nil {
 					msg := ferr.Error()
+					if errors.Is(ferr, errRelayTicketSend) {
+						h.auditRelayTicketFailure(keyEnt.role, p, m, msg)
+						continue
+					}
 					if msg != "agent offline" {
 						h.audit.Log(hubAuditEntry{
 							Event: "route_reject", Role: keyEnt.role, Actor: p.keyLabel,
@@ -1370,25 +1334,6 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-}
-
-func selfSignHosts(addr, extra string) []string {
-	hosts := []string{"localhost", "127.0.0.1", "::1"}
-	if h, err := os.Hostname(); err == nil && h != "" {
-		hosts = append(hosts, h)
-	}
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		host = strings.Trim(host, "[]")
-		if host != "" && host != "0.0.0.0" && host != "::" {
-			hosts = append(hosts, host)
-		}
-	}
-	for _, h := range strings.Split(extra, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			hosts = append(hosts, h)
-		}
-	}
-	return hosts
 }
 
 func main() {
@@ -1405,7 +1350,13 @@ func main() {
 	tlsHosts := flag.String("tls-host", "", "comma separated extra hostnames/IPs for the -tls-selfsign certificate")
 	allowPlaintext := flag.Bool("allow-plaintext", false, "explicitly allow serving plaintext ws:// on a non-loopback address (not recommended)")
 	disableShell := flag.Bool("disable-shell", false, "globally deny interactive shell messages (shell_start/sin/shell_stop)")
+	relaySecretFlag := flag.String("relay-secret", os.Getenv("LYKOHUB_RELAY_SECRET"), "hex secret (>=16 bytes) for signing UDP relay JOIN tickets; empty = random per start")
 	flag.Parse()
+
+	relaySecret, rserr := loadRelaySecret(*relaySecretFlag)
+	if rserr != nil {
+		log.Fatalf("relay-secret: %v", rserr)
+	}
 
 	h := &hub{
 		agents:          map[string]*peer{},
@@ -1417,6 +1368,7 @@ func main() {
 		routeCount:      map[*peer]int{},
 		audit:           newHubAuditLogger(*auditLog),
 		disableShell:    *disableShell,
+		relaySecret:     relaySecret,
 	}
 	go h.routeJanitor(nil)
 	tc := &tokenChecker{file: *keysFile, seen: map[string]int64{}}
@@ -1433,7 +1385,7 @@ func main() {
 	}
 	h.auth = tc
 	if *stunAddr != "" {
-		startSTUN(*stunAddr)
+		startSTUN(*stunAddr, relaySecret)
 	}
 	log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.fileEntries()), *keysFile)
 	h.allow = loadAllow(*allowFile)

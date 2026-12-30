@@ -604,7 +604,7 @@ func mustDial(o *options, jsonOut bool) *ctl {
 		failOut(jsonOut, exitNoAgent, "dial: "+err.Error(), "")
 		return nil
 	}
-	c.agents = c.awaitAgents(3 * time.Second)
+	c.setAgents(c.awaitAgents(3 * time.Second))
 	return c
 }
 
@@ -678,7 +678,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "dial:", err)
 			os.Exit(exitNoAgent)
 		}
-		c.agents = c.awaitAgents(3 * time.Second)
+		c.setAgents(c.awaitAgents(3 * time.Second))
 		if o.agent != "" {
 			c.cur = o.agent
 		}

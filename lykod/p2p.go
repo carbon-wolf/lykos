@@ -14,8 +14,9 @@ import (
 )
 
 type relayReq struct {
-	addr string
-	room []byte
+	addr   string
+	room   []byte
+	ticket string
 }
 
 // p2pReq 是经 UDP 直连/中继通道执行的一次文件操作参数。
@@ -198,7 +199,7 @@ func (a *agent) handleP2P(m *wa.Msg) {
 				addr = a.stunServer()
 			}
 			select {
-			case s.relayCh <- relayReq{addr: addr, room: []byte(m.D)}:
+			case s.relayCh <- relayReq{addr: addr, room: []byte(m.D), ticket: m.State}:
 			default:
 			}
 			s.p.CancelPunch()
@@ -249,7 +250,7 @@ func (a *agent) p2pRun(id string, req p2pReq, s *p2pSess) {
 	case peerCands = <-s.cands:
 	case req := <-s.relayCh:
 		usedRelay = true
-		if err := s.p.SetupRelay(req.addr, req.room, 2); err != nil {
+		if err := s.p.SetupRelay(req.addr, req.room, 2, req.ticket); err != nil {
 			a.p2pFailSess(id, s, "relay-setup")
 			a.removeSession(id, s)
 			return
@@ -306,7 +307,7 @@ func (a *agent) waitRelay(id string, s *p2pSess, timeout time.Duration) bool {
 }
 
 func (a *agent) joinRelaySession(id string, s *p2pSess, req relayReq) bool {
-	if err := s.p.SetupRelay(req.addr, req.room, 2); err != nil {
+	if err := s.p.SetupRelay(req.addr, req.room, 2, req.ticket); err != nil {
 		a.p2pFailSess(id, s, "relay-setup")
 		return false
 	}

@@ -953,7 +953,7 @@ func (c *ctl) doUpdate(agentID, localExe string, timeout time.Duration) (*update
 	deadline := time.Now().Add(40 * time.Second)
 	for time.Now().Before(deadline) {
 		c.awaitAgents(2 * time.Second)
-		for _, a := range c.agents {
+		for _, a := range c.agentSnapshot() {
 			if a.Since <= oldSince {
 				continue
 			}
