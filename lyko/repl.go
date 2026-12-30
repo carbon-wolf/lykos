@@ -119,10 +119,8 @@ func (r *replState) prompt() string {
 	return c.cur + "> "
 }
 
-func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bool, source string) (string, bool) {
-	if source == "" {
-		source = "repl"
-	}
+func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bool) (string, bool) {
+	source := "repl"
 	switch dec.Tier {
 	case tierAllow:
 		return "auto_allow", true
@@ -196,7 +194,7 @@ func (r *replState) readLine() (string, error) {
 }
 
 func (r *replState) run() {
-	defer r.finishRawShellReport("repl_exit", "REPL exited")
+	defer r.finishRawShellOnREPLExit("repl_exit", "REPL exited")
 	fmt.Fprintln(console, "lyko REPL — 输入 menu 打开新手引导，help 查看全部命令")
 	fmt.Fprintln(console, "提示: Tab 补全、Up/Down 历史、Ctrl-R 搜索历史、Ctrl-C 中断命令、Ctrl-D 退出")
 	for !r.quit {
@@ -461,7 +459,7 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateExec(f.raw)
-		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"], "repl")
+		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"])
 		if !ok {
 			break
 		}
@@ -532,7 +530,7 @@ func (r *replState) handleLine(line string) {
 		aid, remote := c.cur, f.args[0]
 		if f.bools["delete"] {
 			dec := evaluateAction("sync-delete", remote)
-			if _, ok := r.confirmGateREPL(dec, aid, f.bools["y"] || f.bools["yes"], "repl"); !ok {
+			if _, ok := r.confirmGateREPL(dec, aid, f.bools["y"] || f.bools["yes"]); !ok {
 				break
 			}
 		}
@@ -834,7 +832,7 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateAction("elevate", c.cur)
-		decision, ok := r.confirmGateREPL(dec, c.cur, false, "repl")
+		decision, ok := r.confirmGateREPL(dec, c.cur, false)
 		if !ok {
 			break
 		}
@@ -857,7 +855,7 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateAction("update", f.args[0])
-		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"], "repl")
+		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"])
 		if !ok {
 			break
 		}
@@ -878,7 +876,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		dec := evaluateAction("revoke", target)
-		decision, ok := r.confirmGateREPL(dec, "", false, "repl")
+		decision, ok := r.confirmGateREPL(dec, "", false)
 		if !ok {
 			break
 		}
@@ -917,7 +915,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		dec := evaluateAction("stop", c.cur)
-		decision, ok := r.confirmGateREPL(dec, c.cur, false, "repl")
+		decision, ok := r.confirmGateREPL(dec, c.cur, false)
 		if !ok {
 			break
 		}

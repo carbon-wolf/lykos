@@ -39,9 +39,21 @@ func TestRedactSecretsExpandedPatterns(t *testing.T) {
 			wantSub: "https://[REDACTED]@example.com/path",
 		},
 		{
-			name:    "mysql-password",
+			name:    "mysql-password-attached",
 			in:      "mysql -uroot -pSuperSecret db",
 			leaks:   []string{"SuperSecret"},
+			wantSub: "[REDACTED]",
+		},
+		{
+			name:    "mysql-password-space",
+			in:      "mysql -u root -p SuperSecret db",
+			leaks:   []string{"SuperSecret"},
+			wantSub: "[REDACTED]",
+		},
+		{
+			name:    "mysql-long-password",
+			in:      "mysql --password secretpw db",
+			leaks:   []string{"secretpw"},
 			wantSub: "[REDACTED]",
 		},
 		{
@@ -106,5 +118,75 @@ func TestShellRecorderRedactsPEMAcrossChunks(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "[REDACTED]") || !strings.Contains(got, "before ") || !strings.Contains(got, "after") {
 		t.Fatalf("unexpected redacted output stream: %q", got)
+	}
+}
+
+func TestShellRecorderFlushesPartialTokenTailOnClose(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	rec, err := newShellRecorder(dir, "node1", "sh-flush-tail")
+	if err != nil {
+		t.Fatalf("newShellRecorder: %v", err)
+	}
+	chunk := "visible-----BEGIN RSA"
+	if err := rec.recordOutput("stdout", chunk); err != nil {
+		t.Fatalf("recordOutput: %v", err)
+	}
+	path := rec.Path()
+	if err := rec.close("done", ""); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	var out strings.Builder
+	for _, ev := range readShellRecord(t, path) {
+		if ev.Event == "output" && ev.Stream == "stdout" {
+			out.WriteString(ev.Data)
+		}
+	}
+	if got := out.String(); got != chunk {
+		t.Fatalf("close() dropped or duplicated pending tail: got %q, want %q", got, chunk)
+	}
+}
+
+func TestShellRecorderPEMStateIndependentPerStream(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	rec, err := newShellRecorder(dir, "node1", "sh-streams")
+	if err != nil {
+		t.Fatalf("newShellRecorder: %v", err)
+	}
+	writes := []struct{ stream, data string }{
+		{"stdout", "out1 -----BEGIN RSA PRIV"},
+		{"stderr", "err1\n"},
+		{"stdout", "ATE KEY-----\nsecretSTDOUT\n"},
+		{"stderr", "err2-----END "},
+		{"stdout", "-----END RSA PRIVATE KEY-----\nout2\n"},
+	}
+	for _, w := range writes {
+		if err := rec.recordOutput(w.stream, w.data); err != nil {
+			t.Fatalf("recordOutput(%s): %v", w.stream, err)
+		}
+	}
+	path := rec.Path()
+	if err := rec.close("done", ""); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	var stdout, stderr strings.Builder
+	for _, ev := range readShellRecord(t, path) {
+		if ev.Event != "output" {
+			continue
+		}
+		switch ev.Stream {
+		case "stdout":
+			stdout.WriteString(ev.Data)
+		case "stderr":
+			stderr.WriteString(ev.Data)
+		}
+	}
+	if strings.Contains(stdout.String(), "secretSTDOUT") || !strings.Contains(stdout.String(), "[REDACTED]") {
+		t.Fatalf("stdout PEM was not redacted across chunks: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "out1") || !strings.Contains(stdout.String(), "out2") {
+		t.Fatalf("stdout non-secret content lost: %q", stdout.String())
+	}
+	if got := stderr.String(); got != "err1\nerr2-----END " {
+		t.Fatalf("stderr must be redacted independently of stdout PEM state: got %q", got)
 	}
 }

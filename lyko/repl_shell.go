@@ -68,6 +68,24 @@ func (r *replState) finishRawShellReport(reason, errMsg string) {
 	r.finishRawShellReportResult(reason, errMsg, true)
 }
 
+// finishRawShellOnREPLExit 在 REPL 正常/异常退出时 best-effort 停止远端 raw shell。
+func (r *replState) finishRawShellOnREPLExit(reason, errMsg string) {
+	rec := r.shellRec
+	if !r.shellOn || rec == nil {
+		r.finishRawShellReport(reason, errMsg)
+		return
+	}
+	var stopErr error
+	if c := r.getC(); c != nil {
+		stopErr = c.send(&wa.Msg{T: "shell_stop", Agent: rec.agent, ID: rec.session})
+	}
+	if stopErr != nil {
+		r.finishRawShellReportResult(reason, errMsg+"; shell_stop send failed: "+stopErr.Error(), false)
+		return
+	}
+	r.finishRawShellReport(reason, errMsg)
+}
+
 func (r *replState) finishRawShellReportResult(reason, errMsg string, ok bool) {
 	rec := r.shellRec
 	var agentID, sessionID, recPath string
@@ -242,14 +260,35 @@ func (r *replState) handleShellLine(line string) {
 	agentID, shellID := c.cur, r.shellID
 	rec := r.shellRec
 	if rec == nil {
-		r.finishRawShell("record_error", "session recording unavailable")
+		stopErrText := ""
+		if c != nil && agentID != "" && shellID != "" {
+			if stopErr := c.send(&wa.Msg{T: "shell_stop", Agent: agentID, ID: shellID}); stopErr != nil {
+				stopErrText = "; shell_stop send failed: " + stopErr.Error()
+			}
+		}
+		closeErr := r.finishRawShell("record_error", "session recording unavailable")
 		fmt.Fprintln(console, "\n[raw shell aborted: session recording unavailable]")
+		errText := "raw shell session recording unavailable" + stopErrText
+		if closeErr != nil {
+			errText += "; session recording close: " + closeErr.Error()
+		}
 		activeAudit.Log(clientAuditEntry{
 			Source: replShellAuditSource, Agent: agentID, Action: "exec", Target: line,
 			Session: shellID, GateTier: rawShellTier, GateRule: rawShellRule,
 			Decision: "error", OK: false, ExitCode: exitFailed,
-			Error: "raw shell session recording unavailable",
+			Error: errText,
 		})
+		closeEntry := clientAuditEntry{
+			Source: replShellAuditSource, Agent: agentID, Action: "shell_close", Target: shellID,
+			Session: shellID, Decision: "record_error", OK: true, ExitCode: exitOK,
+		}
+		if closeErr != nil {
+			closeEntry.Decision = "error"
+			closeEntry.OK = false
+			closeEntry.ExitCode = exitFailed
+			closeEntry.Error = "close session recording: " + closeErr.Error()
+		}
+		activeAudit.Log(closeEntry)
 		return
 	}
 	recPath := rec.Path()
@@ -258,10 +297,13 @@ func (r *replState) handleShellLine(line string) {
 		Reason: "raw interactive shell has no per-line gate", Action: "exec", Cmd: line,
 	}
 
-	if !r.shellOn || r.shellID != shellID || c.agentByID(agentID) == nil {
-		if !r.shellOn || r.shellID == shellID {
-			r.finishRawShellReport("session_changed", "shell session changed before dispatch")
+	offline := c.agentByID(agentID) == nil
+	if !r.shellOn || offline {
+		reason := "session_changed"
+		if offline {
+			reason = "agent_offline"
 		}
+		r.finishRawShellReport(reason, "shell session closed before dispatch")
 		fmt.Fprintln(console, "\n[raw shell session ended; line not sent]")
 		activeAudit.Log(clientAuditEntry{
 			Source: replShellAuditSource, Agent: agentID, Action: "exec", Target: line,

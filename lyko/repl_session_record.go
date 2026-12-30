@@ -205,6 +205,21 @@ func (rec *shellRecorder) writeLocked(ev shellRecordEvent) error {
 	if rec.closed || rec.f == nil {
 		return errors.New("session recorder is closed")
 	}
+	// 录制落盘前脱敏；与审计共用模式，但不做 1024 字节截断，避免破坏终端会话流。
+	if ev.Event == "output" && ev.Stream != "" {
+		ev.Data = rec.redactOutputLocked(ev.Stream, ev.Data)
+	} else {
+		ev.Data = redactSecretPatterns(ev.Data)
+	}
+	ev.Error = redactSecretPatterns(ev.Error)
+	return rec.emitLocked(ev)
+}
+
+// emitLocked 写出已经完成脱敏的事件（调用方持有 rec.mu）。
+func (rec *shellRecorder) emitLocked(ev shellRecordEvent) error {
+	if rec.closed || rec.f == nil {
+		return errors.New("session recorder is closed")
+	}
 	if ev.Version == 0 {
 		ev.Version = shellRecordVersion
 	}
@@ -213,13 +228,6 @@ func (rec *shellRecorder) writeLocked(ev shellRecordEvent) error {
 	}
 	ev.Session = rec.session
 	ev.Agent = rec.agent
-	// 录制落盘前脱敏；与审计共用模式，但不做 1024 字节截断，避免破坏终端会话流。
-	if ev.Event == "output" && ev.Stream != "" {
-		ev.Data = rec.redactOutputLocked(ev.Stream, ev.Data)
-	} else {
-		ev.Data = redactSecretPatterns(ev.Data)
-	}
-	ev.Error = redactSecretPatterns(ev.Error)
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return err
@@ -276,7 +284,8 @@ func (rec *shellRecorder) close(reason, errMsg string) error {
 			if !st.inPEM && st.carry != "" {
 				data := redactSecretPatterns(st.carry)
 				st.carry = ""
-				if err := rec.writeLocked(shellRecordEvent{Event: "output", Stream: stream, Data: data}); err != nil {
+				// 尾部已不再是流式前缀候选，直接落盘，避免再次进入跨分片状态机。
+				if err := rec.emitLocked(shellRecordEvent{Event: "output", Stream: stream, Data: data}); err != nil {
 					errs = append(errs, err)
 				}
 			}

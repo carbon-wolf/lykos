@@ -123,7 +123,7 @@ var secretRedactRules = []secretRedactRule{
 	// Authorization: Basic <base64>。
 	{regexp.MustCompile(`(?i)(authorization\s*:\s*basic\s+)([A-Za-z0-9+/=]+)`), `${1}[REDACTED]`},
 	// mysql/mariadb 的 -p<password> 与 sshpass -p <password>。
-	{regexp.MustCompile(`(?i)(\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^\r\n]*?\s-p['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^\r\n]*?\s-p\s*['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
 	{regexp.MustCompile(`(?i)(\bsshpass\b[^\r\n]*?\s-p\s*['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
 	// 通用口令/令牌/密钥键值与命令行开关。
 	{regexp.MustCompile(`(?i)(--?(?:pass|password|tok|token|secret|key|auth)\s*[=\s]\s*)([^\s'"]+)`), `${1}[REDACTED]`},
