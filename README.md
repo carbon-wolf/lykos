@@ -19,7 +19,7 @@
 | 📁 **文件传输** | P2P 直连优先，支持断点续传、压缩与差量同步，大文件流式读写不整文件载入内存 |
 | 🔀 **端口转发** | 支持 `-L` / `-R` / `-D`（SOCKS5），一台路由接入即可访问其所在内网 |
 | 🖼️ **看屏** | 在浏览器中查看 Windows 桌面并操作鼠标键盘 |
-| 🛡️ **三层安全门禁** | 只读命令自动放行；写操作与不确定命令默认拦截并请求确认；高危命令永久拒绝，`--yes` 不可绕过 |
+| 🛡️ **三层安全门禁** | 只读命令自动放行；写操作与不确定命令默认拦截并请求确认；当前命令行直接命中的高危命令永久拒绝，`--yes` 不可绕过（词法护栏，非持久 Shell 沙箱） |
 | 🧾 **审计日志** | 控制端与 `lykohub` 分别记录脱敏 JSONL 审计日志 |
 | 🔑 **分角色凭据** | `agent` / `ctrl` / `ctrl-ro` / `both`，支持按节点独立密钥与单条吊销 |
 
@@ -89,6 +89,8 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o lykod.exe ./lyk
 
 控制面使用标准 TLS 1.3。`-tls-selfsign-out` 指定的证书（及同目录 `<path>.key` 私钥）会持久化并在重启后复用；省略该参数则仅在内存中生成临时证书。未配置任何 TLS 参数时，`lykohub` 仅允许在回环地址上以明文 ws 监听（并打印警告），监听其他地址必须显式传入 `-allow-plaintext`。
 
+`lykohub -disable-shell` 会在服务端全局拒绝交互 Shell 消息（`shell_start`/`sin`/`shell_stop`），不影响受控 `exec`、文件传输与只读操作。
+
 `lyko` 与 `lykod` 默认使用系统根证书校验 `wss://` 服务端，拒绝明文 `ws://`；私有 CA 或自签证书通过 `--ca-cert` 指定（`lyko generate` 会把当前 `--ca-cert` 写入生成的节点配置）；`--insecure` 仅用于显式调试（同时允许明文 ws，且不能与 `--ca-cert` 同时使用）。若前置 nginx / CDN，必须使用 L4 TCP 透传，不要在前置代理上终结 TLS。
 
 `keysfile` 每行格式为 `<hexkey> <role> <label>`，支持的角色：
@@ -110,9 +112,12 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o lykod.exe ./lyk
   "token": "<64位十六进制控制端密钥>",
   "stun": "hub.example.com:3478",
   "auditLog": "",
+  "shellRecordDir": "",
   "caCert": "/etc/lykos/hub.pem"
 }
 ```
+
+`shellRecordDir` 是不安全 raw Shell 的本地会话录制目录（默认 `~/.lykos/sessions`），也可用 `--shell-record-dir` / `LYKO_SHELL_RECORD_DIR` 覆盖；无法确定用户目录且未显式配置时拒绝进入 raw Shell。
 
 ### 3. 接入 `lykod` 节点
 
@@ -129,17 +134,24 @@ lykod.exe -config lykod-lab-win-01.json
 
 # 可选：节点端硬只读模式（拒绝 exec/shell/put/update/elevate）
 lykod.exe -config lykod-lab-win-01.json -read-only
+
+# 可选：只禁用 raw shell（拒绝 shell_start/sin，不影响受控 exec）
+lykod.exe -config lykod-lab-win-01.json -no-shell
 ```
+
+节点端 `-no-shell` 也可由配置项 `"allowShell": false` 或环境变量 `LYKOD_ALLOW_SHELL=false` 启用，仅拒绝 `shell_start`/`sin`，不影响受控 `exec` 与原生只读操作；`-read-only` 与 hub 的 `ctrl-ro` 仍然全禁。
 
 ## 安全门禁与审计
 
-所有 `exec` 命令（CLI、REPL、`watch --exec`）以及高危维护操作（`update`、`stop`、`elevate`、`revoke`、`get --sync --delete`）均经过三层安全门禁：
+所有一次性 `exec` 命令（CLI、REPL、`watch --exec`）以及高危维护操作（`update`、`stop`、`elevate`、`revoke`、`get --sync --delete`）均经过三层安全门禁。REPL 的原始交互 Shell 不适用逐行门禁，另有独立准入边界，见下文。
 
 | 层级 | 判定范围 | 处理方式 |
 |---|---|---|
-| **Tier 0 · `allow`** | 无重定向、无命令串联、无命令替换的严格只读命令（含纯只读管道），且不访问敏感凭据路径（如 `~/.ssh/*`、`.env`、`*.pem`、`/etc/shadow` 等） | 自动放行 |
-| **Tier 1 · `confirm`**（默认 Fail-Closed） | 写操作、壳元字符（`&&`、`;`、`>`、`$()`）、解释器调用（`cmd`、`powershell`、`bash`、`python`）、读取敏感路径等 | 交互终端提示 `[y/N]` 确认；非交互或 `--json` 模式默认拒绝（退出码 `5`，`confirm_required`），人工复核后需显式传入 `-y` / `--yes` |
-| **Tier 2 · `deny`** | 不可逆高危命令（`format`、`diskpart`、`rm -rf /`、`del /f /s /q`、`vssadmin delete shadows`、`shutdown`/`reboot` 等） | 永久拒绝，**即使传入 `--yes` 也不可绕过**（退出码 `5`，`denied`） |
+| **Tier 0 · `allow`** | 无重定向、无命令串联、无命令替换/`%` 展开的严格只读命令（含纯只读管道），且不访问敏感凭据路径（如 `~/.ssh/*`、`.env`、`*.pem`、`/etc/shadow` 等） | 自动放行 |
+| **Tier 1 · `confirm`**（默认 Fail-Closed） | 写操作、壳元字符（`&&`、`;`、`>`、`$()`、`%VAR%`、cmd 语义下单引号内的运算符）、解释器调用（`cmd`、`powershell`、`bash`、`python`）、读取敏感路径等 | 交互终端提示 `[y/N]` 确认；非交互或 `--json` 模式默认拒绝（退出码 `5`，`confirm_required`），人工复核后需显式传入 `-y` / `--yes` |
+| **Tier 2 · `deny`** | 当前被评估命令行直接命中的不可逆高危命令（`format`、`diskpart`、`rm -rf /`、`del /f /s /q`、`vssadmin delete shadows`、`shutdown`/`reboot` 等） | 永久拒绝，**即使传入 `--yes` 也不可绕过**（退出码 `5`，`denied`）；这是词法护栏，不是持久 Shell 状态/脚本的沙箱保证 |
+
+`git` 与 `rg` 已整体移出 Tier 0；`uniq` 的输出文件参数，以及 `sort`/`more`/`findstr`/`find` 无显式文件且无管道输入的 stdin 消费形式，都会转 Tier 1。`netsh` 仅首个子命令为 `show` 才可能自动放行，并拒绝脚本开关。`ipconfig` 仅无参或 `/all`、`/allcompartments`、`/displaydns`、`/showclassid` 只读开关可自动放行（其他开关如 `/release6`、`/renew6`、`/setclassid` 转确认）；`ifconfig` 已移出 Tier 0，`file` 的选项与 `arp` 的非列表形式都需确认。
 
 本地预检（不连接服务端）：
 
@@ -150,6 +162,8 @@ lyko exec --dry-run --json "systemctl restart nginx"
 ```
 
 审计日志默认以自动脱敏的 JSONL 格式写入 `~/.lykos/audit.jsonl`（可用 `--audit-log off` 关闭），服务端通过 `-audit <path>` 集中落盘。
+
+REPL 原始交互 Shell 默认禁用，只有真实交互 TTY（非管道、非机器输出）才能进入：必须显式执行 `shell --unsafe`（不再额外弹出 `Proceed? [y/N]` 确认，`--yes` 不能替代显式命令）。入场提示会明示“会话内没有逐行门禁、也没有续行/解释器沙箱、除本地 :quit/:clear 等控制命令外，输入按原始空白（含空行）直接发送并强制录制”。`--json` 与非交互调用永远不能触发 `shell_start`/`sin`；TTY 只证明连接到终端，不能区分人类与 PTY 驱动的自动化，硬禁需使用上述开关。会话内的逐行 Tier 1 确认以及续行/解释器正则拦截均已撤销；`raw shell` 不是安全沙箱，需要硬禁时请使用 `lykod -no-shell`、配置文件 `allowShell: false`、`lykohub -disable-shell` 或 `lykod -read-only`。控制端在进入前强制创建本地 JSONL 会话录制（默认 `~/.lykos/sessions`，可用 `--shell-record-dir` / `LYKO_SHELL_RECORD_DIR` / 配置项 `shellRecordDir` 指定），录制内容在落盘前按审计脱敏规则处理；无法确定用户目录且未显式配置、录制不可用则拒绝进入，录制失败立即终止会话并尝试发送 shell_stop；发送失败时也会尽力补发 shell_stop 以停止远端 Shell，发送/停止失败都会记入审计错误。类 Unix 上新建录制目录为 0700、文件为 0600，已有录制目录若对组/其他用户开放则拒绝进入；Windows 上 Go 不设置或校验 DACL，录制继承目标目录 ACL，自定义目录必须由部署者确认仅授权账户可访问。录制事件为 `session_start`/`input`/`output`/`session_end`，包含触发密钥与令牌脱敏规则的输入输出片段，仍应按敏感数据保护。成功进入写 `action=shell_open`/`decision=unsafe_flag` 审计；逐行下发以 `repl-shell` 来源、`gateTier=raw`、`gateRule=unsafe-raw`、`decision=unsafe_send` 记录，并带 `session` 与 `recording`；正常或异常关闭写 `shell_close`，关闭失败写 `shell_close`/`error`；与当前 `shellID` 匹配的 `err` 会关闭会话与录制器，旧会话消息丢弃。
 
 ## JSON 输出与退出码
 

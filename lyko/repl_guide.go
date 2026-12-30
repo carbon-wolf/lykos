@@ -97,7 +97,7 @@ func (r *replState) runGuide() {
 		fmt.Fprintln(console, "\n=== lyko 新手引导 ===")
 		fmt.Fprintf(console, "当前目标: %s   在线: %s\n", c.cur, c.ids())
 		fmt.Fprintln(console, "  1) 查看/选择在线节点        2) 执行命令")
-		fmt.Fprintln(console, "  3) 进入交互 shell          4) 上传文件到目标机")
+		fmt.Fprintln(console, "  3) 进入不安全 raw shell    4) 上传文件到目标机")
 		fmt.Fprintln(console, "  5) 从目标机下载文件        6) 系统信息 / 截屏 / 剪贴板")
 		fmt.Fprintln(console, "  7) 浏览远端目录            8) 后台任务")
 		fmt.Fprintln(console, "  9) 凭据管理               10) 生成新节点配置（见下方提示）")
@@ -124,7 +124,12 @@ func (r *replState) runGuide() {
 			}
 		case "3":
 			if r.ensureAgent() {
-				r.handleLine("shell")
+				if v, err := r.ask("原始 shell 不安全且会本地录制；输入 unsafe 继续", ""); err == nil && v == "unsafe" {
+					r.handleLine("shell --unsafe")
+					if r.shellOn {
+						return
+					}
+				}
 			}
 		case "4":
 			if r.ensureAgent() {

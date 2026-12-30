@@ -357,6 +357,7 @@ type agent struct {
 	host     string
 	stunAddr string
 	readOnly bool
+	noShell  bool
 	p2p      map[string]*p2pSess
 	hiQ      chan []byte
 	loQ      chan []byte
@@ -484,6 +485,10 @@ func (a *agent) isMutating(m *wa.Msg) bool {
 	return !wa.ReadOnlyAllowed(m)
 }
 
+func (a *agent) blocksShell(m *wa.Msg) bool {
+	return a.noShell && (m.T == "shell_start" || m.T == "sin")
+}
+
 func (a *agent) handle(m *wa.Msg) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -492,6 +497,10 @@ func (a *agent) handle(m *wa.Msg) {
 	}()
 	if a.readOnly && a.isMutating(m) {
 		a.send(&wa.Msg{T: "err", ID: m.ID, Msg: "agent is running in read-only mode"})
+		return
+	}
+	if a.blocksShell(m) {
+		a.send(&wa.Msg{T: "err", ID: m.ID, Msg: "interactive shell is disabled on this agent (-no-shell / allowShell=false)"})
 		return
 	}
 	switch m.T {
@@ -761,6 +770,7 @@ func main() {
 	tok := flag.String("tok", "", "hex HMAC authentication key")
 	stunFlag := flag.String("stun", "", "STUN/UDP relay address host:port (default: hub host:3478)")
 	readOnlyFlag := flag.Bool("read-only", false, "enforce read-only mode (refuse exec/shell/put/update/elevate)")
+	noShell := flag.Bool("no-shell", false, "disable interactive raw shell (refuse shell_start/sin) without affecting exec")
 	elevFlag := flag.Bool("elevate", false, "prompt UAC to run elevated")
 	flag.Bool("no-elevate", false, "deprecated no-op (elevation is opt-in)")
 	ttl := flag.Duration("ttl", 0, "optional auto-exit duration")
@@ -813,6 +823,7 @@ func main() {
 	}
 
 	maybeAutoElevate(*elevFlag)
+	allowShell := resolveAllowShell(cfg, *noShell)
 
 	urls := csv(*urlFlag)
 	ips := csv(*ipFlag)
@@ -834,6 +845,7 @@ func main() {
 		host:     host,
 		stunAddr: deriveSTUNAddr(*stunFlag, ips, urls),
 		readOnly: *readOnlyFlag,
+		noShell:  !allowShell,
 	}
 
 	if *ttl > 0 {
@@ -845,6 +857,8 @@ func main() {
 
 	if a.readOnly {
 		log.Printf("lykod starting id=%s (read-only mode)", a.id)
+	} else if a.noShell {
+		log.Printf("lykod starting id=%s (interactive shell disabled)", a.id)
 	}
 	backoff := 3 * time.Second
 	for {

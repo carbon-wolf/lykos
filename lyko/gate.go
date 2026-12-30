@@ -21,6 +21,9 @@ import (
 //   - Tier 2 (deny):    Irreversible catastrophic commands (disk format, root wipe,
 //                       shadow/event wipe, host shutdown/reboot). Hard-refused even
 //                       when --yes is passed.
+//
+// The gate is lexical and evaluates the submitted command line(s), not a live shell
+// session or script. It is a guardrail, not a sandbox for persistent cmd.exe state.
 
 const (
 	tierAllow   = "allow"
@@ -164,7 +167,7 @@ func evaluateExec(cmd string) gateDecision {
 	}
 
 	// 4. Every segment in a simple pipeline must be strictly read-only AND free of sensitive path reads.
-	for _, seg := range segments {
+	for i, seg := range segments {
 		if reason := checkSensitiveArgs(seg); reason != "" {
 			return gateDecision{
 				Tier:   tierConfirm,
@@ -174,7 +177,7 @@ func evaluateExec(cmd string) gateDecision {
 				Cmd:    trimmed,
 			}
 		}
-		if ok, reason := isReadOnlySegment(seg); !ok {
+		if ok, reason := isReadOnlySegment(seg, i > 0); !ok {
 			return gateDecision{
 				Tier:   tierConfirm,
 				Rule:   "non-readonly",
@@ -248,9 +251,11 @@ func evaluateAction(action, target string) gateDecision {
 	}
 }
 
-// splitShellPipeline splits a single-line command by '|' while respecting single/double quotes.
-// Any redirection (>, <), chaining (&&, ||, ;, &), or command substitution (`...`, $(...), %...%)
-// sets unsafeMeta so the caller fails closed to Tier 1.
+// splitShellPipeline splits a single-line command by '|' while keeping the gate fail-closed for
+// both POSIX-ish and cmd.exe syntax. cmd.exe does NOT treat single quotes as quoting: operators,
+// ^ and % expansion inside '...' are still detected and force Tier 1. % is rejected anywhere
+// because cmd.exe expands %VAR% even inside single or double quotes. Double-quoted characters
+// that cmd.exe does not treat as operators remain token data.
 func splitShellPipeline(s string) (segments [][]string, unsafeMeta string, parseErr string) {
 	var curSeg []string
 	var tok strings.Builder
@@ -280,6 +285,17 @@ func splitShellPipeline(s string) (segments [][]string, unsafeMeta string, parse
 				quote = 0
 				continue
 			}
+			// cmd.exe expands %VAR% even inside single or double quotes.
+			if c == '%' {
+				return nil, "%", ""
+			}
+			// cmd.exe has no single-quote quoting: operators and ^ inside '...' remain active.
+			if quote == '\'' {
+				switch c {
+				case '&', '|', '<', '>', ';', '^':
+					return nil, string(c), ""
+				}
+			}
 			// Command substitution still expands inside double quotes in bash/PS.
 			if quote == '"' {
 				if c == '`' {
@@ -306,6 +322,9 @@ func splitShellPipeline(s string) (segments [][]string, unsafeMeta string, parse
 			}
 			tok.WriteRune(c)
 			inTok = true
+		case '%':
+			// cmd.exe expands %VAR% even when quoted; never auto-allow it.
+			return nil, "%", ""
 		case ';':
 			return nil, ";", ""
 		case '>':
@@ -370,11 +389,11 @@ func normCmdName(raw string) string {
 var simpleReadOnlyCmds = map[string]bool{
 	// Cross-platform / Unix read-only inspection
 	"ls": true, "cat": true, "head": true, "tail": true, "wc": true,
-	"grep": true, "egrep": true, "fgrep": true, "rg": true,
+	"grep": true, "egrep": true, "fgrep": true,
 	"stat": true, "file": true, "pwd": true, "whoami": true, "id": true,
 	"uname": true, "hostname": true, "uptime": true, "date": true,
 	"df": true, "du": true, "free": true, "ps": true, "ss": true,
-	"netstat": true, "ifconfig": true, "dig": true, "nslookup": true,
+	"netstat": true, "dig": true, "nslookup": true,
 	"ping": true, "lsblk": true, "lscpu": true, "lspci": true, "lsusb": true,
 	"dmesg": true, "journalctl": true, "which": true, "whereis": true,
 	"readlink": true, "realpath": true, "basename": true, "dirname": true,
@@ -401,7 +420,22 @@ var simpleReadOnlyCmds = map[string]bool{
 	"test-connection": true, "test-netconnection": true, "resolve-dnsname": true,
 }
 
-func isReadOnlySegment(seg []string) (bool, string) {
+func isShellInterpreterName(cmd string) bool {
+	switch cmd {
+	case "cmd", "powershell", "powershell_ise", "pwsh", "sh", "bash", "zsh", "fish", "wsl",
+		"py", "pyw", "pythonw", "jshell", "node", "nodejs", "deno", "bun",
+		"wscript", "cscript", "mshta", "rundll32", "iex", "invoke-expression":
+		return true
+	}
+	for _, prefix := range []string{"python", "lua", "php", "perl", "ruby"} {
+		if strings.HasPrefix(cmd, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isReadOnlySegment(seg []string, hasPipedInput bool) (bool, string) {
 	if len(seg) == 0 {
 		return false, "empty segment"
 	}
@@ -409,27 +443,14 @@ func isReadOnlySegment(seg []string) (bool, string) {
 	args := seg[1:]
 
 	// Explicitly disallow shell wrappers / scripting engines from auto-allow.
-	switch cmd {
-	case "cmd", "powershell", "pwsh", "sh", "bash", "zsh", "fish", "python", "python3", "perl", "ruby", "node", "wscript", "cscript", "mshta", "rundll32", "iex", "invoke-expression":
+	if isShellInterpreterName(cmd) {
 		return false, fmt.Sprintf("shell/interpreter %q requires confirmation", cmd)
 	}
 
 	if simpleReadOnlyCmds[cmd] {
 		// Guard against mutating flags on otherwise read-only tools.
-		if cmd == "ipconfig" {
-			for _, a := range args {
-				la := strings.ToLower(a)
-				if la == "/release" || la == "/renew" || la == "/flushdns" || la == "/registerdns" {
-					return false, fmt.Sprintf("ipconfig %s modifies network state", a)
-				}
-			}
-		}
-		if cmd == "sort" {
-			for _, a := range args {
-				if a == "-o" || strings.HasPrefix(a, "-o") || strings.HasPrefix(a, "--output") {
-					return false, "sort -o writes to file"
-				}
-			}
+		if ok, reason := simpleReadOnlyArgPolicy(cmd, args, hasPipedInput); !ok {
+			return false, reason
 		}
 		return true, ""
 	}
@@ -437,6 +458,9 @@ func isReadOnlySegment(seg []string) (bool, string) {
 	// Subcommand-scoped read-only tools
 	switch cmd {
 	case "find":
+		if !hasPipedInput && !findHasExplicitFileArg(args) {
+			return false, "find requires an explicit search string and file/path argument"
+		}
 		// Windows `find` is string search; Unix `find` can mutate with -delete/-exec/-ok/-fprint.
 		for _, a := range args {
 			la := strings.ToLower(a)
@@ -460,10 +484,11 @@ func isReadOnlySegment(seg []string) (bool, string) {
 		}
 		return false, "route requires confirmation unless 'route print'"
 	case "arp":
-		if len(args) >= 1 && (strings.ToLower(args[0]) == "-a" || strings.ToLower(args[0]) == "-n" || strings.ToLower(args[0]) == "-an") {
+		if ok, reason := arpReadOnlyArgs(args); ok {
 			return true, ""
+		} else {
+			return false, reason
 		}
-		return false, "arp requires confirmation unless listing table (-a/-n)"
 	case "ip":
 		if len(args) >= 1 {
 			sub := strings.ToLower(args[0])
@@ -481,19 +506,6 @@ func isReadOnlySegment(seg []string) (bool, string) {
 			}
 		}
 		return false, "systemctl subcommand modifies unit state"
-	case "git":
-		if len(args) >= 1 {
-			sub := strings.ToLower(args[0])
-			if sub == "status" || sub == "log" || sub == "diff" || sub == "branch" || sub == "rev-parse" || sub == "show" {
-				for _, a := range args[1:] {
-					if a == "-d" || a == "-D" || a == "-m" || a == "-M" || a == "--delete" {
-						return false, "git branch mutation flag requires confirmation"
-					}
-				}
-				return true, ""
-			}
-		}
-		return false, "git subcommand requires confirmation"
 	case "docker":
 		if len(args) >= 1 {
 			sub := strings.ToLower(args[0])
@@ -503,12 +515,16 @@ func isReadOnlySegment(seg []string) (bool, string) {
 		}
 		return false, "docker subcommand requires confirmation"
 	case "netsh":
-		for _, a := range args {
-			if strings.ToLower(a) == "show" {
-				return true, ""
+		if len(args) >= 1 && strings.EqualFold(args[0], "show") {
+			for _, a := range args[1:] {
+				la := strings.ToLower(a)
+				if la == "-f" || la == "/f" || strings.HasPrefix(la, "-f=") || strings.HasPrefix(la, "/f=") || la == "exec" {
+					return false, fmt.Sprintf("netsh %s can execute a script", a)
+				}
 			}
+			return true, ""
 		}
-		return false, "netsh without 'show' requires confirmation"
+		return false, "netsh requires confirmation unless the first command is 'show'"
 	case "reg":
 		if len(args) >= 1 && strings.ToLower(args[0]) == "query" {
 			return true, ""
@@ -517,6 +533,161 @@ func isReadOnlySegment(seg []string) (bool, string) {
 	}
 
 	return false, fmt.Sprintf("command %q is not in read-only allowlist", cmd)
+}
+
+func arpReadOnlyArgs(args []string) (bool, string) {
+	if len(args) == 0 || len(args) > 2 {
+		return false, "arp requires confirmation unless listing table (-a/-n) with at most one target"
+	}
+	switch strings.ToLower(args[0]) {
+	case "-a", "-n", "-an":
+	default:
+		return false, "arp requires confirmation unless listing table (-a/-n)"
+	}
+	if len(args) == 2 && (strings.HasPrefix(args[1], "-") || strings.HasPrefix(args[1], "/")) {
+		return false, "arp extra arguments are not a read-only target"
+	}
+	return true, ""
+}
+
+// ipconfigReadOnlyArgs 只允许无参数或明确的只读开关，避免继续维护不断增长的危险开关黑名单。
+func ipconfigReadOnlyArgs(args []string) (bool, string) {
+	if len(args) == 0 {
+		return true, ""
+	}
+	hasSwitch, hasShowClassID := false, false
+	for _, a := range args {
+		if !strings.HasPrefix(a, "/") {
+			continue
+		}
+		switch strings.ToLower(a) {
+		case "/all", "/allcompartments", "/displaydns":
+			hasSwitch = true
+		case "/showclassid":
+			hasSwitch = true
+			hasShowClassID = true
+		default:
+			return false, fmt.Sprintf("ipconfig %s is not an allowed read-only switch", a)
+		}
+	}
+	if !hasSwitch {
+		return false, "ipconfig requires an allowed read-only switch or no arguments"
+	}
+	if !hasShowClassID {
+		for _, a := range args {
+			if !strings.HasPrefix(a, "/") {
+				return false, fmt.Sprintf("ipconfig unexpected argument %q", a)
+			}
+		}
+	}
+	return true, ""
+}
+
+func hasArgPrefix(args []string, prefixes string) bool {
+	for _, a := range args {
+		if a != "" && strings.ContainsRune(prefixes, rune(a[0])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWindowsFindSwitch(s string) bool {
+	switch strings.ToLower(s) {
+	case "/v", "/c", "/n", "/i":
+		return true
+	default:
+		return false
+	}
+}
+
+// findHasExplicitFileArg 只处理显式文件/路径形式：Windows find 的已知开关不计入，
+// 至少还需搜索串与文件名两个参数；Unix find 的表达式参数同样计入，但单个路径（find .）转确认。
+func findHasExplicitFileArg(args []string) bool {
+	n := 0
+	for _, a := range args {
+		if isWindowsFindSwitch(a) {
+			continue
+		}
+		n++
+	}
+	return n >= 2
+}
+
+// simpleReadOnlyArgPolicy 对参数面较宽、会写文件或会从 stdin 读数据的命令做保守白名单。
+// hasPipedInput 表示该段位于管道 '|' 之后，stdin 来自上一命令，不会消费 raw Shell 的下一行。
+// 未列出的 simpleReadOnlyCmds 继续由各自的既有守卫处理；git 与 rg 已整体移出 Tier 0。
+func simpleReadOnlyArgPolicy(cmd string, args []string, hasPipedInput bool) (bool, string) {
+	switch cmd {
+	case "date":
+		// Windows 的 date 无参会进入修改日期的交互提示；只读形式为 date /t。
+		if len(args) == 1 && strings.EqualFold(args[0], "/t") {
+			return true, ""
+		}
+		return false, "date requires confirmation unless used as 'date /t'"
+	case "hostname", "dmesg", "journalctl":
+		if len(args) == 0 {
+			return true, ""
+		}
+		return false, fmt.Sprintf("%s with arguments requires confirmation", cmd)
+	case "chcp":
+		if len(args) == 0 {
+			return true, ""
+		}
+		return false, "chcp with arguments modifies the console code page"
+	case "nslookup":
+		// 无参 nslookup 进入交互提示，会吞掉持久 raw shell 的下一条 sin。
+		if len(args) > 0 {
+			return true, ""
+		}
+		return false, "nslookup without arguments enters an interactive prompt"
+	case "ipconfig":
+		return ipconfigReadOnlyArgs(args)
+	case "file":
+		// file 的编译 magic 等选项会写文件；保守起见任何选项都需确认。
+		if hasArgPrefix(args, "-") {
+			return false, "file options require confirmation"
+		}
+		return true, ""
+	case "sort":
+		if hasArgPrefix(args, "-+/") {
+			return false, "sort options require confirmation (only plain file arguments are auto-allowed)"
+		}
+		if len(args) == 0 && !hasPipedInput {
+			return false, "sort without a file or piped input reads stdin"
+		}
+		return true, ""
+	case "more":
+		if hasArgPrefix(args, "-+/") {
+			return false, "more options require confirmation (only plain file arguments are auto-allowed)"
+		}
+		if len(args) == 0 && !hasPipedInput {
+			return false, "more without a file or piped input reads stdin"
+		}
+		return true, ""
+	case "findstr":
+		if hasArgPrefix(args, "/") {
+			return false, "findstr options require confirmation"
+		}
+		if !hasPipedInput && len(args) < 2 {
+			return false, "findstr requires an explicit search string and file, or piped input"
+		}
+		return true, ""
+	case "uniq":
+		if hasArgPrefix(args, "-+") {
+			return false, "uniq options require confirmation"
+		}
+		// uniq [INPUT [OUTPUT]]：第二个位置参数是输出文件，绝不能自动放行。
+		if len(args) >= 2 {
+			return false, "uniq with an output file argument is not read-only"
+		}
+		if len(args) == 0 && !hasPipedInput {
+			return false, "uniq without a file or piped input reads stdin"
+		}
+		return true, ""
+	default:
+		return true, ""
+	}
 }
 
 // enforceGateCLI applies the 3-tier gate for one-shot CLI invocations.

@@ -241,6 +241,7 @@ type hub struct {
 	pfResets         []pendingPfReset
 	hasPfResets      atomic.Bool
 	pfFlushScheduled atomic.Bool
+	disableShell     bool
 }
 
 // pendingPfReset 是待发送给节点的 pf 控制通知（rconn 拒绝复位 / 父监听 rstop），
@@ -1307,6 +1308,15 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 				_ = p.send(&wa.Msg{T: "err", ID: m.ID, Msg: "denied: read-only controller key"})
 				continue
 			}
+			if h.disableShell && isShellMessageType(m.T) {
+				h.audit.Log(hubAuditEntry{
+					Event: "cmd_denied_shell", Role: keyEnt.role, Actor: p.keyLabel,
+					ClientIP: p.clientIP, Agent: m.Agent, Action: m.T, ReqID: m.ID,
+					Summary: auditSummaryForMsg(m), Reason: "interactive shell is disabled on this hub",
+				})
+				_ = p.send(&wa.Msg{T: "err", ID: m.ID, Msg: "denied: interactive shell is disabled on this hub"})
+				continue
+			}
 			if shouldAuditCtrlMsg(m.T) {
 				h.audit.Log(hubAuditEntry{
 					Event: "cmd_dispatch", Role: keyEnt.role, Actor: p.keyLabel,
@@ -1394,6 +1404,7 @@ func main() {
 	tlsSelfSignOut := flag.String("tls-selfsign-out", "", "with -tls-selfsign: persist the certificate PEM here (private key stored at <path>.key); reused on restart. Empty = ephemeral in-memory certificate")
 	tlsHosts := flag.String("tls-host", "", "comma separated extra hostnames/IPs for the -tls-selfsign certificate")
 	allowPlaintext := flag.Bool("allow-plaintext", false, "explicitly allow serving plaintext ws:// on a non-loopback address (not recommended)")
+	disableShell := flag.Bool("disable-shell", false, "globally deny interactive shell messages (shell_start/sin/shell_stop)")
 	flag.Parse()
 
 	h := &hub{
@@ -1405,6 +1416,7 @@ func main() {
 		children:        map[string]map[string]struct{}{},
 		routeCount:      map[*peer]int{},
 		audit:           newHubAuditLogger(*auditLog),
+		disableShell:    *disableShell,
 	}
 	go h.routeJanitor(nil)
 	tc := &tokenChecker{file: *keysFile, seen: map[string]int64{}}

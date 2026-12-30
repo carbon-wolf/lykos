@@ -11,16 +11,17 @@ import (
 )
 
 type clientFileConfig struct {
-	URLs     []string `json:"urls,omitempty"`
-	IPs      []string `json:"ips,omitempty"`
-	User     string   `json:"user,omitempty"`
-	Pass     string   `json:"pass,omitempty"`
-	Tok      string   `json:"token,omitempty"`
-	Agent    string   `json:"agent,omitempty"`
-	STUN     string   `json:"stun,omitempty"`
-	AuditLog string   `json:"auditLog,omitempty"`
-	CACert   string   `json:"caCert,omitempty"`
-	Insecure bool     `json:"insecure,omitempty"`
+	URLs           []string `json:"urls,omitempty"`
+	IPs            []string `json:"ips,omitempty"`
+	User           string   `json:"user,omitempty"`
+	Pass           string   `json:"pass,omitempty"`
+	Tok            string   `json:"token,omitempty"`
+	Agent          string   `json:"agent,omitempty"`
+	STUN           string   `json:"stun,omitempty"`
+	AuditLog       string   `json:"auditLog,omitempty"`
+	ShellRecordDir string   `json:"shellRecordDir,omitempty"`
+	CACert         string   `json:"caCert,omitempty"`
+	Insecure       bool     `json:"insecure,omitempty"`
 }
 
 func defaultLykoConfigPath() string {
@@ -93,12 +94,13 @@ func applyConfigAndEnv(o *options) error {
 	}
 
 	var fcURLs, fcIPs []string
-	var fcUser, fcPass, fcTok, fcAgent, fcSTUN, fcAudit, fcCA string
+	var fcUser, fcPass, fcTok, fcAgent, fcSTUN, fcAudit, fcShellRecord, fcCA string
 	var fcInsecure bool
 	if fc != nil {
 		fcURLs, fcIPs = fc.URLs, fc.IPs
 		fcUser, fcPass, fcTok = fc.User, fc.Pass, fc.Tok
 		fcAgent, fcSTUN, fcAudit = fc.Agent, fc.STUN, fc.AuditLog
+		fcShellRecord = fc.ShellRecordDir
 		fcCA, fcInsecure = fc.CACert, fc.Insecure
 	}
 
@@ -112,6 +114,7 @@ func applyConfigAndEnv(o *options) error {
 	o.agent = pickStr(o.agent, []string{"LYKO_AGENT", "AGCTL_AGENT"}, fcAgent, "")
 	o.stun = pickStr(o.stun, []string{"LYKO_STUN"}, fcSTUN, def.STUN)
 	o.auditLog = pickStr(o.auditLog, []string{"LYKO_AUDIT_LOG"}, fcAudit, defaultAuditLogPath())
+	o.shellRecordDir = pickStr(o.shellRecordDir, []string{"LYKO_SHELL_RECORD_DIR"}, fcShellRecord, defaultShellRecordDir())
 	o.caCert = pickStr(o.caCert, []string{"LYKO_CA_CERT"}, fcCA, "")
 	if !o.insecureSet {
 		if v, ok := os.LookupEnv("LYKO_INSECURE"); ok && strings.TrimSpace(v) != "" {

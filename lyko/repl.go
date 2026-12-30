@@ -35,7 +35,7 @@ var replHelp = map[string]string{
 	"agents":     "agents | list | nodes     刷新并列出在线节点（* 标记当前目标）",
 	"use":        "use <id|->                选择当前目标（在线 id 或唯一前缀；- 切回上一个）",
 	"exec":       "exec [--async] [--timeout 60s] [-y] <cmd>  执行命令（经过三层安全门禁；Ctrl-C 可中断）",
-	"shell":      "shell                     进入交互 shell（:quit / exit 返回，Ctrl-C 清空当前行）",
+	"shell":      "shell --unsafe            进入不安全 raw shell（需真实 TTY + 显式 --unsafe；无逐行门禁；脱敏录制；:quit / exit 返回）",
 	"get":        "get [-r] [--resume] [--bg] [--parallel N] [-z] [--segments N] [--tar] [--sync] [--delete] [--skip-existing] <remote> [local]  下载（校验 sha256；--bg 后台不阻塞 REPL）",
 	"put":        "put [-r] [--resume] [--bg] [--parallel N] [-z] [--tar] [--sync] [--skip-existing] <local> <remote>  上传（校验 sha256；--bg 后台不阻塞 REPL）",
 	"ls":         "ls [-r] [path]            列出远端目录（-r 递归）",
@@ -69,6 +69,8 @@ type replState struct {
 	opts        *options
 	shellOn     bool
 	shellID     string
+	shellRec    *shellRecorder
+	shellTTY    func() bool
 	prev        string
 	quit        bool
 	guidePrompt string
@@ -105,7 +107,7 @@ func (r *replState) prompt() string {
 		return r.guidePrompt
 	}
 	if r.shellOn {
-		return "sh> "
+		return "unsafe-sh> "
 	}
 	c := r.getC()
 	if c.cur == "" {
@@ -117,17 +119,21 @@ func (r *replState) prompt() string {
 	return c.cur + "> "
 }
 
-func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bool) (string, bool) {
+func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bool, source string) (string, bool) {
+	if source == "" {
+		source = "repl"
+	}
 	switch dec.Tier {
 	case tierAllow:
 		return "auto_allow", true
 	case tierDeny:
 		fmt.Fprintf(console, "[gate: DENIED] rule=%s — %s\n", dec.Rule, dec.Reason)
-		activeAudit.Log(clientAuditEntry{
-			Source: "repl", Agent: agentID, Action: dec.Action, Target: dec.Cmd,
+		entry := clientAuditEntry{
+			Source: source, Agent: agentID, Action: dec.Action, Target: dec.Cmd,
 			GateTier: dec.Tier, GateRule: dec.Rule, Decision: "denied",
 			OK: false, ExitCode: exitDenied, Error: dec.Reason,
-		})
+		}
+		activeAudit.Log(entry)
 		return "denied", false
 	case tierConfirm:
 		if autoYes {
@@ -139,15 +145,26 @@ func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bo
 		}
 		ans, err := r.ask("Proceed? [y/N]", "n")
 		r.guidePrompt = ""
-		if err == nil && (strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes")) {
+		if err != nil {
+			fmt.Fprintf(console, "[gate: confirmation error: %v]\n", err)
+			entry := clientAuditEntry{
+				Source: source, Agent: agentID, Action: dec.Action, Target: dec.Cmd,
+				GateTier: dec.Tier, GateRule: dec.Rule, Decision: "error",
+				OK: false, ExitCode: exitFailed, Error: err.Error(),
+			}
+			activeAudit.Log(entry)
+			return "error", false
+		}
+		if strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes") {
 			return "user_confirmed", true
 		}
 		fmt.Fprintln(console, "[cancelled]")
-		activeAudit.Log(clientAuditEntry{
-			Source: "repl", Agent: agentID, Action: dec.Action, Target: dec.Cmd,
+		entry := clientAuditEntry{
+			Source: source, Agent: agentID, Action: dec.Action, Target: dec.Cmd,
 			GateTier: dec.Tier, GateRule: dec.Rule, Decision: "user_declined",
 			OK: false, ExitCode: exitDenied, Error: "cancelled by user",
-		})
+		}
+		activeAudit.Log(entry)
 		return "user_declined", false
 	default:
 		return "denied", false
@@ -179,6 +196,7 @@ func (r *replState) readLine() (string, error) {
 }
 
 func (r *replState) run() {
+	defer r.finishRawShellReport("repl_exit", "REPL exited")
 	fmt.Fprintln(console, "lyko REPL — 输入 menu 打开新手引导，help 查看全部命令")
 	fmt.Fprintln(console, "提示: Tab 补全、Up/Down 历史、Ctrl-R 搜索历史、Ctrl-C 中断命令、Ctrl-D 退出")
 	for !r.quit {
@@ -189,6 +207,7 @@ func (r *replState) run() {
 				return
 			}
 			if errors.Is(err, errConnClosed) {
+				r.finishRawShellReport("connection_closed", "connection closed")
 				if !r.reconnect(false) {
 					return
 				}
@@ -239,22 +258,17 @@ func (r *replState) asyncMsg(m wa.Msg) {
 	case "agents":
 		c.agents = m.List
 		if r.shellOn && c.agentByID(c.cur) == nil {
-			r.shellOn = false
-			r.shellID = ""
+			r.finishRawShellReport("agent_offline", "target agent went offline")
 			fmt.Fprintln(console, "\n[agent went offline; left shell]")
 		}
 		r.ed.SetPrompt(r.prompt())
 	case "sout":
-		if m.D != "" {
-			fmt.Fprint(console, m.D)
-		}
-		if m.E != "" {
-			fmt.Fprint(console, m.E)
+		if r.shellOn && m.ID == r.shellID {
+			r.handleShellOutput(m)
 		}
 	case "shell_exit":
-		if r.shellOn {
-			r.shellOn = false
-			r.shellID = ""
+		if r.shellOn && m.ID == r.shellID {
+			r.finishRawShellReport("remote_exit", "remote shell exited")
 			fmt.Fprintln(console, "\n[shell exited]")
 			r.ed.SetPrompt(r.prompt())
 		}
@@ -265,6 +279,10 @@ func (r *replState) asyncMsg(m wa.Msg) {
 	case "exit":
 		fmt.Fprintf(console, "\n[exit %d]\n", m.Code)
 	case "err":
+		if r.shellOn && m.ID == r.shellID {
+			r.finishRawShellReport("remote_error", m.Msg)
+			r.ed.SetPrompt(r.prompt())
+		}
 		fmt.Fprintf(console, "\n[err] %s\n", m.Msg)
 	case "msg":
 		fmt.Fprintf(console, "\n[agent] %s\n", m.Msg)
@@ -379,22 +397,28 @@ func repError(errStr string, code int) bool {
 }
 
 func (r *replState) handleLine(line string) {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return
-	}
 	if r.shellOn {
-		if line == ":quit" || line == ":q" || line == "exit" {
-			r.getC().send(&wa.Msg{T: "shell_stop", Agent: r.getC().cur, ID: r.shellID})
-			r.shellOn = false
-			r.shellID = ""
+		control := strings.TrimSpace(line)
+		if control == ":quit" || control == ":q" || control == "exit" {
+			c := r.getC()
+			sid := r.shellID
+			if stopErr := c.send(&wa.Msg{T: "shell_stop", Agent: c.cur, ID: sid}); stopErr != nil {
+				fmt.Fprintf(console, "\n[shell stop send failed: %v]\n", stopErr)
+				r.finishRawShellReportResult("local_quit", "left raw shell; shell_stop send failed: "+stopErr.Error(), false)
+				return
+			}
+			r.finishRawShellReport("local_quit", "left raw shell")
 			return
 		}
-		if line == ":clear" {
+		if control == ":clear" {
 			r.clearScreen()
 			return
 		}
-		r.getC().send(&wa.Msg{T: "sin", Agent: r.getC().cur, ID: r.shellID, D: line})
+		r.handleShellLine(line)
+		return
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
 		return
 	}
 	fields := strings.Fields(line)
@@ -437,7 +461,7 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateExec(f.raw)
-		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"])
+		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"], "repl")
 		if !ok {
 			break
 		}
@@ -461,13 +485,7 @@ func (r *replState) handleLine(line string) {
 			})
 		}
 	case "shell":
-		if !r.ensureAgent() {
-			break
-		}
-		r.shellOn = true
-		r.shellID = r.getC().nextID("sh")
-		r.getC().send(&wa.Msg{T: "shell_start", Agent: r.getC().cur, ID: r.shellID})
-		fmt.Fprintln(console, "(cmd shell; :quit / exit to leave)")
+		r.cmdRawShell(rest)
 	case "ls":
 		f := parseREPLFlags(rest, false)
 		if !r.ensureAgent() {
@@ -514,7 +532,7 @@ func (r *replState) handleLine(line string) {
 		aid, remote := c.cur, f.args[0]
 		if f.bools["delete"] {
 			dec := evaluateAction("sync-delete", remote)
-			if _, ok := r.confirmGateREPL(dec, aid, f.bools["y"] || f.bools["yes"]); !ok {
+			if _, ok := r.confirmGateREPL(dec, aid, f.bools["y"] || f.bools["yes"], "repl"); !ok {
 				break
 			}
 		}
@@ -816,7 +834,7 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateAction("elevate", c.cur)
-		decision, ok := r.confirmGateREPL(dec, c.cur, false)
+		decision, ok := r.confirmGateREPL(dec, c.cur, false, "repl")
 		if !ok {
 			break
 		}
@@ -839,7 +857,7 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateAction("update", f.args[0])
-		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"])
+		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"], "repl")
 		if !ok {
 			break
 		}
@@ -860,7 +878,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		dec := evaluateAction("revoke", target)
-		decision, ok := r.confirmGateREPL(dec, "", false)
+		decision, ok := r.confirmGateREPL(dec, "", false, "repl")
 		if !ok {
 			break
 		}
@@ -899,7 +917,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		dec := evaluateAction("stop", c.cur)
-		decision, ok := r.confirmGateREPL(dec, c.cur, false)
+		decision, ok := r.confirmGateREPL(dec, c.cur, false, "repl")
 		if !ok {
 			break
 		}
@@ -1264,14 +1282,9 @@ func (c *ctl) dispatch(m wa.Msg) {
 	case "exit":
 		fmt.Fprintf(console, "\n[exit %d]\n", m.Code)
 	case "sout":
-		if m.D != "" {
-			fmt.Fprint(console, m.D)
-		}
-		if m.E != "" {
-			fmt.Fprint(console, m.E)
-		}
+		// 非 raw Shell 等待流不接受 shell 输出；迟到消息由 REPL 主状态机按 shellID 过滤或丢弃。
 	case "shell_exit":
-		fmt.Fprint(console, "\n[shell exited]\n")
+		// 同上：避免已关闭会话的迟到退出消息污染后续 exec 输出。
 	case "err":
 		fmt.Fprintf(console, "\n[err] %s\n", m.Msg)
 	case "msg":

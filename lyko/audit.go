@@ -15,14 +15,16 @@ import (
 // Secrets and credentials are automatically redacted before hitting disk.
 type clientAuditEntry struct {
 	TS        string `json:"ts"`
-	Source    string `json:"source"` // cli | repl | watch
+	Source    string `json:"source"` // cli | repl | repl-shell | watch
 	Actor     string `json:"actor"`
 	Agent     string `json:"agent,omitempty"`
 	Action    string `json:"action"`
 	Target    string `json:"target,omitempty"`
+	Session   string `json:"session,omitempty"`
+	Recording string `json:"recording,omitempty"`
 	GateTier  string `json:"gateTier,omitempty"`
 	GateRule  string `json:"gateRule,omitempty"`
-	Decision  string `json:"decision,omitempty"` // auto_allow | flag_yes | user_confirmed | user_declined | confirm_required | denied
+	Decision  string `json:"decision,omitempty"` // auto_allow | flag_yes | user_confirmed | user_declined | confirm_required | denied | unsafe_flag | unsafe_send | error
 	OK        bool   `json:"ok"`
 	ExitCode  int    `json:"exitCode"`
 	ElapsedMs int64  `json:"elapsedMs,omitempty"`
@@ -85,6 +87,9 @@ func (l *clientAuditLogger) Log(e clientAuditEntry) {
 	if e.Error != "" {
 		e.Error = redactSecrets(e.Error)
 	}
+	if e.Recording != "" {
+		e.Recording = redactSecrets(e.Recording)
+	}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return
@@ -104,24 +109,43 @@ func (l *clientAuditLogger) Log(e clientAuditEntry) {
 	_, _ = f.Write(b)
 }
 
-var secretRedactPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(--?(?:pass|password|tok|token|secret|key|auth)\s*[=\s]\s*)([^\s'"]+)`),
-	regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._\-+/=]+)`),
-	regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*)([^\s'",;]+)`),
-	regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b`),
+type secretRedactRule struct {
+	re   *regexp.Regexp
+	repl string
+}
+
+var secretRedactRules = []secretRedactRule{
+	// PEM 私钥块（可跨行）；先替换完整块，再兜底未闭合的 BEGIN 块。
+	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----`), `[REDACTED]`},
+	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*`), `[REDACTED]`},
+	// URL 内嵌 userinfo（user:pass@host / token@host）。
+	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@]+@`), `${1}[REDACTED]@`},
+	// Authorization: Basic <base64>。
+	{regexp.MustCompile(`(?i)(authorization\s*:\s*basic\s+)([A-Za-z0-9+/=]+)`), `${1}[REDACTED]`},
+	// mysql/mariadb 的 -p<password> 与 sshpass -p <password>。
+	{regexp.MustCompile(`(?i)(\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^\r\n]*?\s-p['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(\bsshpass\b[^\r\n]*?\s-p\s*['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
+	// 通用口令/令牌/密钥键值与命令行开关。
+	{regexp.MustCompile(`(?i)(--?(?:pass|password|tok|token|secret|key|auth)\s*[=\s]\s*)([^\s'"]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._\-+/=]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*)([^\s'",;]+)`), `${1}[REDACTED]`},
+	{regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b`), `[REDACTED]`},
 }
 
 func redactSecrets(s string) string {
-	for _, re := range secretRedactPatterns {
-		if re.NumSubexp() >= 2 {
-			s = re.ReplaceAllString(s, `${1}[REDACTED]`)
-		} else {
-			s = re.ReplaceAllString(s, `[REDACTED]`)
-		}
-	}
+	s = redactSecretPatterns(s)
 	const maxLen = 1024
 	if len(s) > maxLen {
 		s = s[:maxLen] + "...(truncated)"
+	}
+	return s
+}
+
+// redactSecretPatterns applies secret redaction without the audit length cap.
+// Session recordings use this so terminal input/output is redacted without truncating chunks.
+func redactSecretPatterns(s string) string {
+	for _, rule := range secretRedactRules {
+		s = rule.re.ReplaceAllString(s, rule.repl)
 	}
 	return s
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,16 +15,17 @@ import (
 // appCfg holds runtime connection parameters for lykod.
 // Precedence: CLI flags > environment variables (LYKOD_*) > config JSON file > embedded defaults (if any).
 type appCfg struct {
-	URL      []string `json:"urls,omitempty"`
-	IP       []string `json:"ips,omitempty"`
-	User     string   `json:"user,omitempty"`
-	Pass     string   `json:"pass,omitempty"`
-	Tok      string   `json:"token,omitempty"`
-	ID       string   `json:"id,omitempty"`
-	STUN     string   `json:"stun,omitempty"`
-	ReadOnly bool     `json:"readOnly,omitempty"`
-	CACert   string   `json:"caCert,omitempty"`
-	Insecure bool     `json:"insecure,omitempty"`
+	URL        []string `json:"urls,omitempty"`
+	IP         []string `json:"ips,omitempty"`
+	User       string   `json:"user,omitempty"`
+	Pass       string   `json:"pass,omitempty"`
+	Tok        string   `json:"token,omitempty"`
+	ID         string   `json:"id,omitempty"`
+	STUN       string   `json:"stun,omitempty"`
+	ReadOnly   bool     `json:"readOnly,omitempty"`
+	AllowShell *bool    `json:"allowShell,omitempty"`
+	CACert     string   `json:"caCert,omitempty"`
+	Insecure   bool     `json:"insecure,omitempty"`
 }
 
 func defaultLykodConfigPaths() []string {
@@ -98,6 +100,9 @@ func loadCfg(explicitPath string) (*appCfg, error) {
 		if fc.ReadOnly {
 			merged.ReadOnly = true
 		}
+		if fc.AllowShell != nil {
+			merged.AllowShell = fc.AllowShell
+		}
 		if fc.CACert != "" {
 			merged.CACert = fc.CACert
 		}
@@ -132,6 +137,13 @@ func loadCfg(explicitPath string) (*appCfg, error) {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("LYKOD_READ_ONLY"))); v == "1" || v == "true" || v == "yes" {
 		merged.ReadOnly = true
 	}
+	if v := strings.TrimSpace(os.Getenv("LYKOD_ALLOW_SHELL")); v != "" {
+		b, perr := strconv.ParseBool(v)
+		if perr != nil {
+			return nil, fmt.Errorf("invalid LYKOD_ALLOW_SHELL %q: must be boolean (true/false)", v)
+		}
+		merged.AllowShell = &b
+	}
 	if v := os.Getenv("LYKOD_CA_CERT"); v != "" {
 		merged.CACert = v
 	}
@@ -141,6 +153,19 @@ func loadCfg(explicitPath string) (*appCfg, error) {
 		}
 	}
 	return merged, nil
+}
+
+// resolveAllowShell applies the precedence default(true) < config/env < CLI -no-shell.
+// -no-shell 只能收紧，不能反向开启被配置禁用的 shell。
+func resolveAllowShell(cfg *appCfg, noShellFlag bool) bool {
+	allow := true
+	if cfg != nil && cfg.AllowShell != nil {
+		allow = *cfg.AllowShell
+	}
+	if noShellFlag {
+		return false
+	}
+	return allow
 }
 
 // deriveSTUNAddr returns explicit stun if set, otherwise derives <first-ip-or-url-host>:3478.

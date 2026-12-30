@@ -31,6 +31,14 @@ func newTestHub(t *testing.T) *testHubEnv {
 }
 
 func newTestHubWithClock(t *testing.T, clock func() time.Time) *testHubEnv {
+	return newTestHubWithClockAndConfig(t, clock, nil)
+}
+
+func newTestHubWithConfig(t *testing.T, configure func(*hub)) *testHubEnv {
+	return newTestHubWithClockAndConfig(t, nil, configure)
+}
+
+func newTestHubWithClockAndConfig(t *testing.T, clock func() time.Time, configure func(*hub)) *testHubEnv {
 	t.Helper()
 	dir := t.TempDir()
 	kf := filepath.Join(dir, "keys")
@@ -58,6 +66,9 @@ func newTestHubWithClock(t *testing.T, clock func() time.Time) *testHubEnv {
 	}
 	if clock != nil {
 		h.now = clock
+	}
+	if configure != nil {
+		configure(h)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(h.ws))
 	t.Cleanup(srv.Close)

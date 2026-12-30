@@ -25,7 +25,6 @@ func TestEvaluateExec_Tier0ReadOnly(t *testing.T) {
 		"free -m",
 		"ip addr show",
 		"systemctl status sshd",
-		"git status",
 		"docker ps",
 		"find /var/log -name '*.log'",
 		`C:\Windows\System32\tasklist.exe /v`,
@@ -53,6 +52,8 @@ func TestEvaluateExec_Tier1ConfirmFailClosed(t *testing.T) {
 		{"echo `whoami`", "shell-metachar"},
 		{`echo "hi $(id)"`, "shell-metachar"},
 		{`dir C:\ ^& del x`, "shell-metachar"},
+		{`echo 'a;b'`, "shell-metachar"},
+		{`echo 'x^y'`, "shell-metachar"},
 		{"ls\nrm foo", "multiline-script"},
 		// Unclosed quotes fail closed
 		{`ls "unclosed`, "parse-ambiguous"},
@@ -63,6 +64,7 @@ func TestEvaluateExec_Tier1ConfirmFailClosed(t *testing.T) {
 		{`ipconfig /flushdns`, "non-readonly"},
 		{`sort -o /etc/passwd /tmp/a`, "non-readonly"},
 		{`git branch -D main`, "non-readonly"},
+		{`git status`, "non-readonly"},
 		{`systemctl restart nginx`, "non-readonly"},
 		{`sc stop Spooler`, "non-readonly"},
 		// Shell wrappers / interpreters / network mutators

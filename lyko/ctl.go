@@ -67,12 +67,17 @@ type ctl struct {
 	poolOnce      sync.Once
 }
 
-func (c *ctl) send(m *wa.Msg) {
+func (c *ctl) send(m *wa.Msg) error {
 	b := wa.EncodeMsg(m)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_ = c.conn.WriteMessage(websocket.BinaryMessage, b)
+	if c.conn == nil {
+		return errors.New("connection is not initialized")
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	return c.conn.WriteMessage(websocket.BinaryMessage, b)
 }
 
 func (c *ctl) nextID(prefix string) string {
