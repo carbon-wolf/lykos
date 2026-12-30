@@ -223,26 +223,33 @@ const (
 )
 
 type hub struct {
-	mu               sync.Mutex
-	agents           map[string]*peer
-	ctrls            map[*peer]bool
-	routes           map[routeKey]*routeEntry
-	clientIndex      map[routeKey]string
-	childAgentIndex  map[routeKey]string
-	children         map[string]map[string]struct{}
-	routeCount       map[*peer]int
-	auth             *tokenChecker
-	allow            cidrList
-	audit            *hubAuditLogger
-	now              func() time.Time // 可注入时钟，便于单测 TTL
-	routeSeq         uint64
-	dropLogAt        time.Time
-	dropCount        int
-	pfResets         []pendingPfReset
-	hasPfResets      atomic.Bool
-	pfFlushScheduled atomic.Bool
-	disableShell     bool
-	relaySecret      []byte
+	mu                 sync.Mutex
+	agents             map[string]*peer
+	ctrls              map[*peer]bool
+	routes             map[routeKey]*routeEntry
+	clientIndex        map[routeKey]string
+	childAgentIndex    map[routeKey]string
+	children           map[string]map[string]struct{}
+	routeCount         map[*peer]int
+	auth               *tokenChecker
+	allow              cidrList
+	audit              *hubAuditLogger
+	now                func() time.Time // 可注入时钟，便于单测 TTL
+	routeSeq           uint64
+	dropLogAt          time.Time
+	dropCount          int
+	pfResets           []pendingPfReset
+	hasPfResets        atomic.Bool
+	pfFlushScheduled   atomic.Bool
+	disableShell       bool
+	relaySecret        []byte
+	maxAgents          int
+	maxCtrls           int
+	connAgents         int
+	connCtrls          int
+	connectionsDrained chan struct{}
+	shuttingDown       atomic.Bool
+	openConns          map[*websocket.Conn]struct{}
 }
 
 // pendingPfReset 是待发送给节点的 pf 控制通知（rconn 拒绝复位 / 父监听 rstop），
@@ -1165,11 +1172,20 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		h.audit.Log(hubAuditEntry{Event: "auth_reject", Role: reqRole, ClientIP: clientIP, Reason: "bad token or role"})
 		return
 	}
+	if !h.acquireConn(w, reqRole, clientIP) {
+		return
+	}
+	defer h.releaseConn(reqRole)
 
 	c, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
+	if !h.trackConn(c) {
+		_ = c.Close()
+		return
+	}
+	defer h.untrackConn(c)
 	c.SetReadLimit(2 << 20) // 单帧上限 2MB，防止认证后的超大消息打爆内存
 	p := newPeer(c)
 	p.keyLabel = keyEnt.label
@@ -1351,7 +1367,12 @@ func main() {
 	allowPlaintext := flag.Bool("allow-plaintext", false, "explicitly allow serving plaintext ws:// on a non-loopback address (not recommended)")
 	disableShell := flag.Bool("disable-shell", false, "globally deny interactive shell messages (shell_start/sin/shell_stop)")
 	relaySecretFlag := flag.String("relay-secret", os.Getenv("LYKOHUB_RELAY_SECRET"), "hex secret (>=16 bytes) for signing UDP relay JOIN tickets; empty = random per start")
+	maxAgentsFlag := flag.Int("max-agents", defaultMaxAgents, "max concurrent agent connections (0 = unlimited)")
+	maxCtrlsFlag := flag.Int("max-ctrls", defaultMaxCtrls, "max concurrent controller connections (0 = unlimited)")
 	flag.Parse()
+	if *maxAgentsFlag < 0 || *maxCtrlsFlag < 0 {
+		log.Fatal("max-agents and max-ctrls must be >= 0")
+	}
 
 	relaySecret, rserr := loadRelaySecret(*relaySecretFlag)
 	if rserr != nil {
@@ -1369,6 +1390,8 @@ func main() {
 		audit:           newHubAuditLogger(*auditLog),
 		disableShell:    *disableShell,
 		relaySecret:     relaySecret,
+		maxAgents:       *maxAgentsFlag,
+		maxCtrls:        *maxCtrlsFlag,
 	}
 	go h.routeJanitor(nil)
 	tc := &tokenChecker{file: *keysFile, seen: map[string]int64{}}
@@ -1384,10 +1407,11 @@ func main() {
 		tc.static = append(tc.static, e)
 	}
 	h.auth = tc
+	stopRelay := func() {}
 	if *stunAddr != "" {
-		startSTUN(*stunAddr, relaySecret)
+		stopRelay = startSTUN(*stunAddr, relaySecret)
 	}
-	log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.fileEntries()), *keysFile)
+	log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.readFileEntriesFresh()), *keysFile)
 	h.allow = loadAllow(*allowFile)
 	if *tlsSelfSign && (*tlsCert != "" || *tlsKey != "") {
 		log.Fatal("-tls-selfsign cannot be combined with -tls-cert/-tls-key")
@@ -1400,6 +1424,7 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		h.ws(w, r)
 	})
+	mux.HandleFunc("/healthz", h.healthz)
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           mux,
@@ -1439,14 +1464,14 @@ func main() {
 		srv.TLSConfig = wa.ServerTLSConfig()
 		srv.TLSConfig.Certificates = []tls.Certificate{cert}
 		listening()
-		log.Fatal(srv.ListenAndServeTLS("", ""))
+		runServer(srv, h, true, "", "", stopRelay)
 	case *tlsCert != "" || *tlsKey != "":
 		if *tlsCert == "" || *tlsKey == "" {
 			log.Fatal("both -tls-cert and -tls-key are required")
 		}
 		srv.TLSConfig = wa.ServerTLSConfig()
 		listening()
-		log.Fatal(srv.ListenAndServeTLS(*tlsCert, *tlsKey))
+		runServer(srv, h, true, *tlsCert, *tlsKey, stopRelay)
 	default:
 		if !addrIsLoopback(*addr) && !*allowPlaintext {
 			log.Fatal("refusing to serve plaintext ws:// on a non-loopback address: configure -tls-cert/-tls-key or -tls-selfsign (or explicitly pass -allow-plaintext)")
@@ -1454,30 +1479,6 @@ func main() {
 		log.Printf("WARNING: serving plaintext ws:// WITHOUT TLS (loopback or -allow-plaintext). Use -tls-cert/-tls-key or -tls-selfsign. " +
 			"If a reverse proxy handles TLS, it must use L4 TCP passthrough, not TLS termination.")
 		listening()
-		log.Fatal(srv.ListenAndServe())
+		runServer(srv, h, false, "", "", stopRelay)
 	}
-}
-
-// addrIsLoopback reports whether addr only binds loopback interfaces. An empty
-// host (":8082", "", or a bare port) means "all interfaces" and is NOT loopback.
-func addrIsLoopback(addr string) bool {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return false
-	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	host = strings.Trim(host, "[]")
-	if host == "" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }

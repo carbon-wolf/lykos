@@ -11,6 +11,7 @@ lykod.json
 lyko.json
 *.jsonl
 ROADMAP.md
+CHANGELOG.md
 
 # Temporary transfer files
 *.part

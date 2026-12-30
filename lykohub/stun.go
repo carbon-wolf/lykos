@@ -10,16 +10,16 @@ import (
 // STUN 报文：20+ 字节、type=0x0001、magic cookie=0x2112A442；中继控制包为 'WGR1' 头
 // （JOIN 54 字节含 HMAC 票据，LEAVE/ACK 22 字节）；其余报文交给中继按来源地址做房间转发
 // （未命中房间的报文直接丢弃）。secret 用于校验 JOIN 票据。
-func startSTUN(addr string, secret []byte) {
+func startSTUN(addr string, secret []byte) func() {
 	ua, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		log.Printf("stun: bad addr %q: %v", addr, err)
-		return
+		return func() {}
 	}
 	c, err := net.ListenUDP("udp", ua)
 	if err != nil {
 		log.Printf("stun: listen %s failed: %v", addr, err)
-		return
+		return func() {}
 	}
 	_ = c.SetReadBuffer(16 << 20)
 	_ = c.SetWriteBuffer(16 << 20)
@@ -48,6 +48,7 @@ func startSTUN(addr string, secret []byte) {
 			rl.handleData(buf[:n], n, ra)
 		}
 	}()
+	return func() { _ = c.Close() }
 }
 
 func buildSTUNResponse(req []byte, ra *net.UDPAddr) []byte {

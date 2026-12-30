@@ -42,6 +42,7 @@ lyko（控制端）  ──TLS 1.3 (WSS)──  lykohub（控制面）  ──TL
 
 - 请求头 `X-CT-Token` 为一次性 HMAC-SHA256 令牌：`<unix 秒>-<随机 nonce>-<HMAC(key, "ts-nonce")>`，300 秒有效窗口，hub 侧维护 nonce 防重放缓存。
 - `X-CT-Role` 声明角色（`agent` / `ctrl`）；服务端使用 `-keysfile` 中对应角色的密钥校验（`agent` / `ctrl` / `ctrl-ro` / `both`），`-auth` 为仅限 ctrl 的静态密钥。
+- `lykohub` 在 WebSocket 升级前按角色预占并发连接名额（`-max-agents` 默认 1000、`-max-ctrls` 默认 128，0 表示不限制），超限返回 HTTP 503 并写 `conn_reject` 审计；`/healthz` 仅返回最小存活状态，不暴露节点数量或凭据信息，停机期间返回 503；密钥列表和新连接鉴权分别读取当前 `keysfile` 快照，不复用旧结果；加载时核对打开的文件与当前路径，不一致时有限重试，仍无法确认则拒绝文件凭据；收到 `SIGINT`/`SIGTERM` 时拒绝新连接、关闭在途连接并最多等待两秒完成 WebSocket 清理；清理完成后同步当前审计文件，超时或同步失败会写入 stderr。审计写入失败也写入 stderr，不会阻断请求处理。
 - `ctrl-ro` 密钥与节点端 `-read-only` 共用 `common.ReadOnlyAllowed` 的 **fail-closed 只读白名单**：仅放行 `list`/`keys`/`ctrl`、`ping`/`hello_ack`、`get`/`ls`/`stat`/`tar`、`jobs`/`job_poll`/`job_data`/`sysinfo`、剪贴板**读取**（`clip` 的操作类型在 `D` 字段，仅 `D="get"` 放行，`D="set"` 及其他值拒绝）、`p2p` 诊断/停止/下载（`init`/`file` 仅 `Msg="get"`，`confirm`/`cand`/`relay` 只推进已有会话）。所有未列入的类型（含未知消息）一律视为变更并被拒绝：`exec`/`shell`、`put`/`fchunk`/`fend`/`chtimes`、`pf` 全部命令、`pfdata`、`pfend`、`vnc`/`vin`、`screenshot`、`kill`/`job_kill`、`update`/`elevate`/`bye`、`addkey`/`revoke` 等；`ctrl-ro` 被拒消息不转发给节点并回 `err`，`lykod -read-only` 在调用任何处理器前同步回 `err`（不发起 `net.Dial`/`net.Listen`/截屏/pf 入队）。
 - `-allowfile` 可用 CIDR 限制控制端来源地址。
 
@@ -93,6 +94,8 @@ REPL 原始交互 Shell 是显式标为不安全的有状态入口，**不纳入
 - 当前版本尚未提供制品签名（如 cosign）与可复现构建验证。
 
 ## 已知限制（当前版本）
+
+- 外部轮换 `keysfile` 建议原子替换文件，避免与正在读取凭据的请求交错。已完成的原地更新即使保留原 mtime 和大小，也会被后续鉴权读取，密钥列表也会读取更新后的快照。轮换不会主动断开已经建立的连接。
 
 - `lykohub` 自身被攻陷时，攻击者可观察并篡改经过它的控制面流量（TLS 在 hub 终结）。
 - `--insecure` / `-allow-plaintext` 模式下不存在传输加密，仅应用于受控调试环境。

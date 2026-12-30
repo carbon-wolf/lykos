@@ -93,6 +93,8 @@ UDP 中继 `JOIN` 需要携带由 hub 经控制面签发的 2 分钟 HMAC 票据
 
 `lykohub -disable-shell` 会在服务端全局拒绝交互 Shell 消息（`shell_start`/`sin`/`shell_stop`），不影响受控 `exec`、文件传输与只读操作。
 
+`lykohub` 通过 `-max-agents`（默认 1000）与 `-max-ctrls`（默认 128）限制并发节点/控制端连接（0 表示不限制），超限返回 HTTP 503；`GET /healthz` 返回最小存活状态（含停机中返回 503）；新连接鉴权和密钥列表均读取经校验的 `keysfile` 快照，不复用旧结果；外部轮换仍建议原子替换；收到 `SIGINT`/`SIGTERM` 时优雅停机，拒绝新连接并关闭在途连接。
+
 `lyko` 与 `lykod` 默认使用系统根证书校验 `wss://` 服务端，拒绝明文 `ws://`；私有 CA 或自签证书通过 `--ca-cert` 指定（`lyko generate` 会把当前 `--ca-cert` 写入生成的节点配置）；`--insecure` 仅用于显式调试（同时允许明文 ws，且不能与 `--ca-cert` 同时使用）。若前置 nginx / CDN，必须使用 L4 TCP 透传，不要在前置代理上终结 TLS。
 
 UDP 中继控制帧自 0.5.3 起升级：`JOIN` 为 54 字节（22 字节头 + 32 字节短期 HMAC 票据），旧版 22 字节 `JOIN` 会被新 hub 丢弃。
@@ -205,7 +207,6 @@ lyko stop -a node1 -y
 - [安全模型](docs/SECURITY_MODEL.md) — 信任边界、传输加密、门禁、已知限制
 - [安全策略](SECURITY.md) — 漏洞报告渠道与范围
 - [贡献指南](CONTRIBUTING.md) — 开发环境、约定与 PR 流程
-- [更新日志](CHANGELOG.md)
 - 问题反馈：[Issue 模板](https://github.com/carbon-wolf/lykos/issues/new/choose) · [Pull Request 模板](.github/PULL_REQUEST_TEMPLATE.md)
 
 ## 许可

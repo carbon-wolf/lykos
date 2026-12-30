@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -39,6 +41,23 @@ func newHubAuditLogger(path string) *hubAuditLogger {
 	return &hubAuditLogger{path: path}
 }
 
+// Sync requests durable storage for the audit file currently at the configured path.
+func (l *hubAuditLogger) Sync() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := os.OpenFile(l.path, os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // No audit file to sync.
+	}
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
 func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	if l == nil {
 		return
@@ -51,6 +70,7 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
+		log.Printf("audit log encode error: %v", err)
 		return
 	}
 	b = append(b, '\n')
@@ -58,15 +78,26 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if dir := filepath.Dir(l.path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o750)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			log.Printf("audit log directory error: %v", err)
+			return
+		}
 	}
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		log.Printf("audit log write error (%s): %v", l.path, err)
+		log.Printf("audit log open error: %v", err)
 		return
 	}
-	defer f.Close()
-	_, _ = f.Write(b)
+	n, err := f.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		log.Printf("audit log write error: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		log.Printf("audit log close error: %v", err)
+	}
 }
 
 var hubSecretPatterns = []*regexp.Regexp{

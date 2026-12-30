@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -83,11 +84,7 @@ func parseKeyLine(line string, isStatic bool) (keyEntry, bool) {
 	return keyEntry{key: kb, hexStr: rest, role: role, label: label, static: isStatic}, true
 }
 
-func (t *tokenChecker) fileEntries() []keyEntry {
-	b, err := os.ReadFile(t.file)
-	if err != nil {
-		return nil
-	}
+func parseKeyFile(b []byte) []keyEntry {
 	var out []keyEntry
 	for _, ln := range strings.Split(string(b), "\n") {
 		if e, ok := parseKeyLine(ln, false); ok {
@@ -97,16 +94,81 @@ func (t *tokenChecker) fileEntries() []keyEntry {
 	return out
 }
 
-func (t *tokenChecker) allEntries() []keyEntry {
-	out := make([]keyEntry, 0, len(t.static)+4)
+func sameKeySnapshot(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() &&
+		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+// 打开路径后取句柄的元数据。Windows 的 os.Stat(path) 可能延迟按路径读取文件身份，
+// 因此不能用它替代句柄快照。
+func openKeyFile(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("keysfile must be a regular file")
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// readKeySnapshot owns f. The path must still resolve to the same unchanged
+// file after parsing; never attach metadata from a replacement to these bytes.
+func readKeySnapshot(path string, f *os.File, before os.FileInfo) ([]keyEntry, bool) {
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil || int64(len(b)) != before.Size() {
+		return nil, false
+	}
+	entries := parseKeyFile(b)
+	after, err := f.Stat()
+	if err != nil || !sameKeySnapshot(before, after) {
+		return nil, false
+	}
+	current, info, err := openKeyFile(path)
+	if err != nil {
+		return nil, false
+	}
+	defer current.Close()
+	if !sameKeySnapshot(after, info) {
+		return nil, false
+	}
+	return entries, true
+}
+
+func (t *tokenChecker) currentEntries() []keyEntry {
+	file := t.readFileEntriesFresh()
+	out := make([]keyEntry, 0, len(t.static)+len(file))
 	out = append(out, t.static...)
-	out = append(out, t.fileEntries()...)
-	return out
+	return append(out, file...)
+}
+
+func (t *tokenChecker) readFileEntriesFresh() []keyEntry {
+	// Avoid observing a partial update from this process; external changes
+	// are still subject to the snapshot checks below.
+	keyFileMu.Lock()
+	defer keyFileMu.Unlock()
+	for range 3 {
+		f, before, err := openKeyFile(t.file)
+		if err != nil {
+			return nil
+		}
+		entries, stable := readKeySnapshot(t.file, f, before)
+		if stable {
+			return entries
+		}
+	}
+	return nil
 }
 
 func (t *tokenChecker) listKeys() []keyInfo {
 	res := make([]keyInfo, 0, 8)
-	for _, e := range t.allEntries() {
+	for _, e := range t.currentEntries() {
 		where := "file"
 		if e.static {
 			where = "static(-auth)"
@@ -252,7 +314,7 @@ func (t *tokenChecker) verifyEntry(tok string, reqRole string, now time.Time) (k
 	}
 	var matched keyEntry
 	found := false
-	for _, e := range t.allEntries() {
+	for _, e := range t.currentEntries() {
 		roleOK := e.role == "both" || e.role == reqRole || (reqRole == "ctrl" && e.role == "ctrl-ro")
 		if !roleOK {
 			continue
