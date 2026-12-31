@@ -93,7 +93,7 @@ func (r *replState) finishRawShellReportResult(reason, errMsg string, ok bool) {
 		agentID, sessionID, recPath = rec.agent, rec.session, rec.Path()
 	}
 	if err := r.finishRawShell(reason, errMsg); err != nil {
-		fmt.Fprintf(console, "\n[session recording close failed: %v]\n", err)
+		fmt.Fprintf(console, "\n[session recording close failed: %s]\n", RedactForOutput(err.Error()))
 		activeAudit.Log(clientAuditEntry{
 			Source: replShellAuditSource, Agent: agentID, Action: "shell_close", Target: sessionID,
 			Session: sessionID, Recording: recPath, Decision: "error",
@@ -178,7 +178,7 @@ func (r *replState) abortRawShell(reason string, cause error, entry clientAuditE
 		closeEntry.Error = "close session recording: " + closeErr.Error()
 	}
 	activeAudit.Log(closeEntry)
-	fmt.Fprintf(console, "\n[raw shell session ended: %v]\n", cause)
+	fmt.Fprintf(console, "\n[raw shell session ended: %s]\n", RedactForOutput(cause.Error()))
 	if r.ed != nil {
 		r.ed.SetPrompt(r.prompt())
 	}
@@ -190,13 +190,13 @@ func (r *replState) cmdRawShell(rest string) {
 		if rest == "" {
 			fmt.Fprintln(console, "raw shell 默认禁用：它是不安全的有状态交互 Shell，会话内没有逐行安全门禁。")
 		} else {
-			fmt.Fprintf(console, "unknown shell arguments %q\n", rest)
+			fmt.Fprintf(console, "unknown shell arguments %q\n", RedactForOutput(rest))
 		}
 		fmt.Fprintln(console, "如确需进入，请显式执行：shell --unsafe（需要真实交互 TTY）")
 		return
 	}
 	if reason := r.rawShellBlockedReason(); reason != "" {
-		fmt.Fprintln(console, "[raw shell refused] "+reason)
+		fmt.Fprintln(console, "[raw shell refused] "+RedactForOutput(reason))
 		return
 	}
 	if !r.ensureAgent() {
@@ -209,7 +209,7 @@ func (r *replState) cmdRawShell(rest string) {
 
 func (r *replState) startUnsafeRawShell() {
 	if reason := r.rawShellBlockedReason(); reason != "" {
-		fmt.Fprintln(console, "[raw shell refused] "+reason)
+		fmt.Fprintln(console, "[raw shell refused] "+RedactForOutput(reason))
 		return
 	}
 	c := r.getC()
@@ -217,7 +217,7 @@ func (r *replState) startUnsafeRawShell() {
 	shellID := c.nextID("sh")
 	rec, err := newShellRecorder(r.shellRecordDir(), agentID, shellID)
 	if err != nil {
-		fmt.Fprintf(console, "[raw shell refused] 无法开始会话录制：%v\n", err)
+		fmt.Fprintf(console, "[raw shell refused] 无法开始会话录制：%s\n", RedactForOutput(err.Error()))
 		activeAudit.Log(clientAuditEntry{
 			Source: replShellAuditSource, Agent: agentID, Action: "shell_open", Target: shellID,
 			Session: shellID, Decision: "error", OK: false, ExitCode: exitFailed,
@@ -236,7 +236,7 @@ func (r *replState) startUnsafeRawShell() {
 		if closeErr != nil {
 			auditErr += "; session recording close: " + closeErr.Error()
 		}
-		fmt.Fprintf(console, "[raw shell failed] %v\n", cause)
+		fmt.Fprintf(console, "[raw shell failed] %s\n", RedactForOutput(cause.Error()))
 		activeAudit.Log(clientAuditEntry{
 			Source: replShellAuditSource, Agent: agentID, Action: "shell_open", Target: shellID,
 			Session: shellID, Recording: recPath, Decision: "error", OK: false, ExitCode: exitFailed, Error: auditErr,
@@ -249,7 +249,7 @@ func (r *replState) startUnsafeRawShell() {
 	})
 	fmt.Fprintln(console, "[UNSAFE RAW SHELL] 已进入不安全的有状态交互 Shell；入场后没有逐行安全门禁，所有输入将直接发送，审计中标记为 raw/unsafe-raw。")
 	fmt.Fprintln(console, "  需要硬禁请使用 lykod -no-shell / lykohub -disable-shell；需要节点写保护请使用 lykod -read-only。")
-	fmt.Fprintf(console, "  [session recording: redacted] %s\n", recPath)
+	fmt.Fprintf(console, "  [session recording: redacted] %s\n", RedactForOutput(recPath))
 	fmt.Fprintln(console, "  (:quit / exit 结束并落盘；Ctrl-C 清空当前行)")
 }
 

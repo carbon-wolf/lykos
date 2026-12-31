@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,5 +84,90 @@ func TestHubAuditLogger(t *testing.T) {
 	}
 	if strings.Contains(got.Summary, "secret999") {
 		t.Fatalf("secret leaked in hub audit: %q", got.Summary)
+	}
+}
+
+func assertHubNoSecrets(t *testing.T, label, text string, secrets []string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(text, secret) {
+			t.Fatalf("%s leaked secret %q in %q", label, secret, text)
+		}
+	}
+}
+
+func TestHubAuditSharedRedactionAcrossFields(t *testing.T) {
+	samples := wa.RedactionSamples()
+	if len(samples) == 0 {
+		t.Fatal("expected shared redaction samples")
+	}
+	for _, sample := range samples {
+		t.Run(sample.Name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "hub-audit.jsonl")
+			l := newHubAuditLogger(p)
+			in := sample.Input
+			l.Log(hubAuditEntry{
+				Event: in, Role: in, Actor: in, ClientIP: in, Agent: in,
+				Action: in, ReqID: in, Summary: in, Reason: in,
+			})
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read hub audit: %v", err)
+			}
+			assertHubNoSecrets(t, "raw hub audit jsonl", string(b), sample.Secrets)
+			var got hubAuditEntry
+			if err := json.Unmarshal(bytes.TrimSpace(b), &got); err != nil {
+				t.Fatalf("decode hub audit entry: %v", err)
+			}
+			for name, field := range map[string]string{
+				"event": got.Event, "role": got.Role, "actor": got.Actor, "clientIp": got.ClientIP,
+				"agent": got.Agent, "action": got.Action, "reqId": got.ReqID,
+				"summary": got.Summary, "reason": got.Reason,
+			} {
+				assertHubNoSecrets(t, "hub audit field "+name, field, sample.Secrets)
+				if field == "" {
+					t.Errorf("hub audit field %s unexpectedly empty", name)
+				}
+			}
+		})
+	}
+}
+
+func TestHubAuditSummaryForMsgRedacts(t *testing.T) {
+	for _, sample := range wa.RedactionSamples() {
+		msgs := []*wa.Msg{
+			{T: "exec", Cmd: sample.Input},
+			{T: "exec_async", Cmd: sample.Input},
+			{T: "get", Path: sample.Input},
+			{T: "addkey", Msg: sample.Input},
+			{T: "revoke", Msg: sample.Input},
+			{T: "pf", Cmd: sample.Input, Path: sample.Input},
+			{T: "clip", Cmd: sample.Input, D: "set"},
+		}
+		for _, m := range msgs {
+			got := auditSummaryForMsg(m)
+			assertHubNoSecrets(t, "auditSummaryForMsg "+sample.Name+"/"+m.T, got, sample.Secrets)
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("auditSummaryForMsg %s/%s missing [REDACTED]: %q", sample.Name, m.T, got)
+			}
+		}
+	}
+}
+
+func TestHubAuditWriteFailureObservable(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := newHubAuditLogger(filepath.Join(blocker, "audit.jsonl"))
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	l.Log(hubAuditEntry{Event: "cmd_dispatch", Summary: "echo hi"})
+	if strings.TrimSpace(buf.String()) == "" || !strings.Contains(buf.String(), "audit log") {
+		t.Fatalf("hub audit write failure not observable: %q", buf.String())
 	}
 }

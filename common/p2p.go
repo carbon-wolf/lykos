@@ -1308,3 +1308,6 @@ func (p *P2P) peerAddrLocked() *net.UDPAddr {
 }
 
 func (p *P2P) UDPSocket() *net.UDPConn { return p.conn }
+
+// IsP2PTimeout distinguishes transport timeouts from protocol and disk errors.
+func IsP2PTimeout(err error) bool { return errors.Is(err, errP2PTimeout) }

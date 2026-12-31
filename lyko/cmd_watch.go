@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,31 +59,92 @@ func matchWatchPrefix(id, prefix string) bool {
 	return id == prefix || strings.HasPrefix(id, prefix)
 }
 
+// watchIntentFromOptions produces the same read-only parsedIntent shape the
+// CLI/REPL parsers produce, so runWatch validates its command-specific options
+// (count/timeout/path policy/confirm) through the shared intent helpers instead
+// of trusting unvalidated options. Main normally already ran parseCLIIntent;
+// direct callers/tests still get the same rejection before any gate/dial.
+func watchIntentFromOptions(o *options) (parsedIntent, error) {
+	if o == nil {
+		return parsedIntent{}, fmt.Errorf("watch requires options")
+	}
+	in := parsedIntent{
+		Source: "cli", Action: "watch", InvokedAs: "watch", Known: true, Implemented: true,
+		Bools: map[string]bool{}, Values: map[string]string{}, Lists: map[string][]string{},
+	}
+	if o.dryRun {
+		return parsedIntent{}, fmt.Errorf("--dry-run is not supported by command \"watch\"; nothing was executed")
+	}
+	if o.relay || o.urelay {
+		return parsedIntent{}, fmt.Errorf("--relay/--urelay are not supported by command \"watch\"; nothing was executed")
+	}
+	if o.agent != "" {
+		in.Values["agent"] = o.agent
+	}
+	if o.watchAny {
+		in.Bools["any"] = true
+	}
+	if o.watchCount != 0 {
+		in.Values["count"] = strconv.Itoa(o.watchCount)
+		if err := validateIntentFlagValue("watch", "count", in.Values["count"]); err != nil {
+			return parsedIntent{}, err
+		}
+	}
+	if o.watchExec != "" {
+		in.Values["exec"] = o.watchExec
+	}
+	if o.yes {
+		in.Bools["yes"] = true
+	}
+	if o.timeoutSet && o.timeout > 0 {
+		in.Values["timeout"] = o.timeout.String()
+		if err := validateIntentFlagValue("watch", "timeout", in.Values["timeout"]); err != nil {
+			return parsedIntent{}, err
+		}
+	}
+	in.Path = pathPolicy{RelayOnly: o.relay, URelayOnly: o.urelay}
+	if err := in.Path.validate(); err != nil {
+		return parsedIntent{}, err
+	}
+	return in, nil
+}
+
 func runWatch(o *options, jsonOut bool) int {
+	wi, werr := watchIntentFromOptions(o)
+	if werr != nil {
+		failOut(jsonOut, exitUsage, werr.Error(), o.agent)
+	}
+	watchExec := wi.Values["exec"]
+	watchAny := wi.Bools["any"]
+	watchYes := wi.Bools["yes"]
+	watchCount := wi.intVal("count", 1)
+	if watchCount <= 0 {
+		watchCount = 1
+	}
+	watchTimeout := wi.durationVal("timeout", 30*time.Minute)
+	if watchTimeout <= 0 {
+		watchTimeout = 30 * time.Minute
+	}
 	var watchGateDec gateDecision
 	var watchDecision string
-	if o.watchExec != "" {
-		watchGateDec = evaluateExec(o.watchExec)
-		watchDecision = enforceGateCLI(watchGateDec, o.agent, o, jsonOut, activeAudit)
+	if watchExec != "" {
+		watchGateDec = evaluateExec(watchExec)
+		gateOpts := *o
+		gateOpts.yes = watchYes
+		watchDecision = enforceGateCLI(watchGateDec, o.agent, &gateOpts, jsonOut, activeAudit)
 	}
 	c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 	if err != nil {
 		failOut(jsonOut, exitNoAgent, "dial: "+err.Error(), "")
 	}
-	timeout := 30 * time.Minute
-	if o.timeoutSet && o.timeout > 0 {
-		timeout = o.timeout
-	}
-	count := o.watchCount
-	if count <= 0 {
-		count = 1
-	}
+	timeout := watchTimeout
+	count := watchCount
 	deadline := time.Now().Add(timeout)
 	seen := map[string]bool{}
 	emitted := 0
 	for _, a := range c.awaitAgents(2 * time.Second) {
 		seen[a.ID] = true
-		if o.watchAny && matchWatchPrefix(a.ID, o.agent) {
+		if watchAny && matchWatchPrefix(a.ID, o.agent) {
 			emitWatch(watchOut{OK: true, Event: "online", Agent: toJAgent(a)}, jsonOut)
 			emitted++
 			if emitted >= count {
@@ -127,15 +189,15 @@ func runWatch(o *options, jsonOut bool) int {
 					continue
 				}
 				ev := watchOut{OK: true, Event: "online", Agent: toJAgent(a)}
-				if o.watchExec != "" {
-					res, code := c.doExecJSON(a.ID, o.watchExec, 30*time.Second, 1<<20)
-					ev.Command = o.watchExec
+				if watchExec != "" {
+					res, code := c.doExecJSON(a.ID, watchExec, 30*time.Second, 1<<20)
+					ev.Command = watchExec
 					ev.Result = res
 					if code != exitOK {
 						ev.Error = res.Error
 					}
 					activeAudit.Log(clientAuditEntry{
-						Source: "watch", Agent: a.ID, Action: "exec", Target: o.watchExec,
+						Source: "watch", Agent: a.ID, Action: "exec", Target: watchExec,
 						GateTier: watchGateDec.Tier, GateRule: watchGateDec.Rule, Decision: watchDecision,
 						OK: code == exitOK, ExitCode: code, ElapsedMs: res.ElapsedMs, Error: res.Error,
 					})

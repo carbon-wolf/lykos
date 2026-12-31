@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,11 +31,12 @@ var replCommands = []string{
 var curPfSess *pfSess // REPL 当前 pf 会话（pf stop 用）
 
 var replHelp = map[string]string{
-	"tasks":      "tasks                     查看 REPL 后台正在运行的 get/put 任务数",
-	"nodes":      "nodes | agents | list     刷新并列出在线节点（* 标记当前目标）",
-	"agents":     "agents | list | nodes     刷新并列出在线节点（* 标记当前目标）",
-	"use":        "use <id|->                选择当前目标（在线 id 或唯一前缀；- 切回上一个）",
-	"exec":       "exec [--async] [--timeout 60s] [-y] <cmd>  执行命令（经过三层安全门禁；Ctrl-C 可中断）",
+	"tasks":  "tasks                     查看 REPL 后台正在运行的 get/put 任务数",
+	"nodes":  "nodes | agents | list     刷新并列出在线节点（* 标记当前目标）",
+	"agents": "agents | list | nodes     刷新并列出在线节点（* 标记当前目标）",
+	"use":    "use <id|->                选择当前目标（在线 id 或唯一前缀；- 切回上一个）",
+	"exec":   "exec [--async] [--timeout 60s] [-y] <cmd>  执行命令（经过三层安全门禁；Ctrl-C 可中断）",
+
 	"shell":      "shell --unsafe            进入不安全 raw shell（需真实 TTY + 显式 --unsafe；无逐行门禁；脱敏录制；:quit / exit 返回）",
 	"get":        "get [-r] [--resume] [--bg] [--parallel N] [-z] [--segments N] [--tar] [--sync] [--delete] [--skip-existing] <remote> [local]  下载（校验 sha256；--bg 后台不阻塞 REPL）",
 	"put":        "put [-r] [--resume] [--bg] [--parallel N] [-z] [--tar] [--sync] [--skip-existing] <local> <remote>  上传（校验 sha256；--bg 后台不阻塞 REPL）",
@@ -81,6 +83,7 @@ type replState struct {
 func runREPL(c *ctl, o *options) {
 	r := &replState{c: c, opts: o}
 	r.ed = newLineEditor(r.complete)
+	r.installHistoryGuard()
 	r.ed.LoadHistory(defaultHistoryPath())
 	console = r.ed.Writer()
 	defer func() {
@@ -121,11 +124,12 @@ func (r *replState) prompt() string {
 
 func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bool) (string, bool) {
 	source := "repl"
+	shown := RedactGateForOutput(dec)
 	switch dec.Tier {
 	case tierAllow:
 		return "auto_allow", true
 	case tierDeny:
-		fmt.Fprintf(console, "[gate: DENIED] rule=%s — %s\n", dec.Rule, dec.Reason)
+		fmt.Fprintf(console, "[gate: DENIED] rule=%s — %s\n", shown.Rule, shown.Reason)
 		entry := clientAuditEntry{
 			Source: source, Agent: agentID, Action: dec.Action, Target: dec.Cmd,
 			GateTier: dec.Tier, GateRule: dec.Rule, Decision: "denied",
@@ -137,14 +141,14 @@ func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bo
 		if autoYes {
 			return "flag_yes", true
 		}
-		fmt.Fprintf(console, "[gate: confirm] target=%s action=%s rule=%s\n  reason: %s\n", agentID, dec.Action, dec.Rule, dec.Reason)
-		if dec.Cmd != "" {
-			fmt.Fprintf(console, "  cmd:    %s\n", dec.Cmd)
+		fmt.Fprintf(console, "[gate: confirm] target=%s action=%s rule=%s\n  reason: %s\n", RedactForOutput(agentID), shown.Action, shown.Rule, shown.Reason)
+		if shown.Cmd != "" {
+			fmt.Fprintf(console, "  cmd:    %s\n", shown.Cmd)
 		}
 		ans, err := r.ask("Proceed? [y/N]", "n")
 		r.guidePrompt = ""
 		if err != nil {
-			fmt.Fprintf(console, "[gate: confirmation error: %v]\n", err)
+			fmt.Fprintf(console, "[gate: confirmation error: %s]\n", RedactForOutput(err.Error()))
 			entry := clientAuditEntry{
 				Source: source, Agent: agentID, Action: dec.Action, Target: dec.Cmd,
 				GateTier: dec.Tier, GateRule: dec.Rule, Decision: "error",
@@ -169,7 +173,18 @@ func (r *replState) confirmGateREPL(dec gateDecision, agentID string, autoYes bo
 	}
 }
 
+// installHistoryGuard keeps raw shell input out of the ordinary editor and
+// persistent history. Normal REPL commands remain recordable after leaving raw
+// shell (the guard consults the live shellOn state on every submitted line).
+func (r *replState) installHistoryGuard() {
+	if r.ed == nil {
+		return
+	}
+	r.ed.SetHistoryGuard(func(string) bool { return !r.shellOn })
+}
+
 func (r *replState) readLine() (string, error) {
+	r.installHistoryGuard()
 	r.ed.SetPrompt(r.prompt())
 	type lineRes struct {
 		line string
@@ -195,8 +210,7 @@ func (r *replState) readLine() (string, error) {
 
 func (r *replState) run() {
 	defer r.finishRawShellOnREPLExit("repl_exit", "REPL exited")
-	fmt.Fprintln(console, "lyko REPL — 输入 menu 打开新手引导，help 查看全部命令")
-	fmt.Fprintln(console, "提示: Tab 补全、Up/Down 历史、Ctrl-R 搜索历史、Ctrl-C 中断命令、Ctrl-D 退出")
+	printREPLBanner(console)
 	for !r.quit {
 		line, err := r.readLine()
 		if err != nil {
@@ -211,7 +225,7 @@ func (r *replState) run() {
 				}
 				continue
 			}
-			fmt.Fprintln(console, "\ninput error:", err)
+			fmt.Fprintln(console, "\ninput error:", RedactForOutput(err.Error()))
 			return
 		}
 		r.handleLine(line)
@@ -235,13 +249,13 @@ func (r *replState) reconnect(manual bool) bool {
 		nc, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 		if err == nil {
 			r.setC(nc)
-			nc.setAgents(nc.awaitAgents(2 * time.Second))
+			nc.awaitAgents(2 * time.Second)
 			fmt.Fprintln(console, "[reconnected]")
 			r.ed.SetPrompt(r.prompt())
 			return true
 		}
 		if manual {
-			fmt.Fprintln(console, "reconnect:", err)
+			fmt.Fprintln(console, "reconnect:", RedactForOutput(err.Error()))
 			return false
 		}
 	}
@@ -254,7 +268,7 @@ func (r *replState) asyncMsg(m wa.Msg) {
 	c := r.getC()
 	switch m.T {
 	case "agents":
-		c.setAgents(m.List)
+		// routeMsg already applied this notification in receive order.
 		if r.shellOn && c.agentByID(c.cur) == nil {
 			r.finishRawShellReport("agent_offline", "target agent went offline")
 			fmt.Fprintln(console, "\n[agent went offline; left shell]")
@@ -278,13 +292,18 @@ func (r *replState) asyncMsg(m wa.Msg) {
 		fmt.Fprintf(console, "\n[exit %d]\n", m.Code)
 	case "err":
 		if r.shellOn && m.ID == r.shellID {
-			r.finishRawShellReport("remote_error", m.Msg)
+			r.finishRawShellReport("remote_error", redactLongHexForDisplay(m.Msg))
 			r.ed.SetPrompt(r.prompt())
 		}
-		fmt.Fprintf(console, "\n[err] %s\n", m.Msg)
+		fmt.Fprintf(console, "\n[err] %s\n", redactLongHexForDisplay(m.Msg))
 	case "msg":
-		fmt.Fprintf(console, "\n[agent] %s\n", m.Msg)
+		fmt.Fprintf(console, "\n[agent] %s\n", redactLongHexForDisplay(m.Msg))
 	}
+}
+
+func printREPLBanner(w io.Writer) {
+	fmt.Fprintln(w, "lyko REPL — 输入 menu 打开新手引导，help 查看全部命令")
+	fmt.Fprintln(w, "提示: Tab 补全、Up/Down 历史、Ctrl-R 搜索历史、Ctrl-C 中断命令、Ctrl-D 退出")
 }
 
 // ---------- 参数解析辅助 ----------
@@ -294,100 +313,12 @@ var (
 	replBgRun int32
 )
 
-func (f replFlags) intVal(key string, def int) int {
-	v := f.values[key]
-	if v == "" {
-		return def
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 1 {
-		return def
-	}
-	return n
-}
-
-type replFlags struct {
-	bools  map[string]bool
-	values map[string]string
-	lists  map[string][]string // 同名标志可重复（pf -L/-R/-D）
-	args   []string
-	raw    string // 原样剩余（用于 exec 等）
-}
-
-func parseREPLFlags(rest string, stopAtPositional bool) replFlags {
-	f := replFlags{bools: map[string]bool{}, values: map[string]string{}, lists: map[string][]string{}}
-	rest = strings.TrimSpace(rest)
-	if rest == "" {
-		return f
-	}
-	tokens := strings.Fields(rest)
-	i := 0
-	for i < len(tokens) {
-		t := tokens[i]
-		if !strings.HasPrefix(t, "-") || (stopAtPositional && len(f.args) > 0) {
-			if !stopAtPositional {
-				for _, a := range tokens[i:] {
-					f.args = append(f.args, strings.Trim(a, `"`))
-				}
-			} else {
-				f.args = append(f.args, tokens[i:]...)
-			}
-			break
-		}
-		if k, v, ok := strings.Cut(t, "="); ok && strings.HasPrefix(k, "-") {
-			f.values[strings.TrimLeft(k, "-")] = strings.Trim(v, `"`)
-			i++
-			continue
-		}
-		name := strings.TrimLeft(t, "-")
-		switch name {
-		case "r", "recursive", "resume", "hash", "follow", "async", "bg", "relay", "urelay",
-			"compress", "gzip", "z", "tar", "sync", "checksum", "delete", "skip-existing", "overwrite", "progress", "y", "yes":
-			f.bools[name] = true
-			i++
-		case "timeout", "rate", "parallel", "segments":
-			if i+1 < len(tokens) {
-				f.values[name] = tokens[i+1]
-				i += 2
-			} else {
-				i++
-			}
-		case "l", "d", "fps", "q", "quality", "scale", "port":
-			// 注意：小写 -r 是布尔（递归），-L/-R/-D 大写为 pf 转发参数
-			key := name
-			if name == "l" || name == "d" {
-				key = strings.ToUpper(name)
-			}
-			if i+1 < len(tokens) {
-				f.lists[key] = append(f.lists[key], strings.Trim(tokens[i+1], `"`))
-				i += 2
-			} else {
-				i++
-			}
-		default:
-			f.bools[name] = true
-			i++
-		}
-	}
-	f.raw = strings.Join(f.args, " ")
-	return f
-}
-
-func flagDuration(f replFlags, name string, def time.Duration) time.Duration {
-	if v, ok := f.values[name]; ok {
-		if d, err := parseDur(v); err == nil {
-			return d
-		}
-	}
-	return def
-}
-
 func repError(errStr string, code int) bool {
 	if code == exitOK && errStr == "" {
 		return false
 	}
 	if errStr != "" {
-		fmt.Fprintf(console, "[err] %s\n", errStr)
+		fmt.Fprintf(console, "[err] %s\n", redactLongHexForDisplay(errStr))
 	} else {
 		fmt.Fprintf(console, "[err] code %d\n", code)
 	}
@@ -401,8 +332,9 @@ func (r *replState) handleLine(line string) {
 			c := r.getC()
 			sid := r.shellID
 			if stopErr := c.send(&wa.Msg{T: "shell_stop", Agent: c.cur, ID: sid}); stopErr != nil {
-				fmt.Fprintf(console, "\n[shell stop send failed: %v]\n", stopErr)
-				r.finishRawShellReportResult("local_quit", "left raw shell; shell_stop send failed: "+stopErr.Error(), false)
+				safeStopErr := RedactForOutput(stopErr.Error())
+				fmt.Fprintf(console, "\n[shell stop send failed: %s]\n", safeStopErr)
+				r.finishRawShellReportResult("local_quit", "left raw shell; shell_stop send failed: "+safeStopErr, false)
 				return
 			}
 			r.finishRawShellReport("local_quit", "left raw shell")
@@ -420,22 +352,44 @@ func (r *replState) handleLine(line string) {
 		return
 	}
 	fields := strings.Fields(line)
-	cmd := fields[0]
-	rest := strings.TrimSpace(line[len(cmd):])
+	invoked := fields[0]
+	rest := strings.TrimSpace(line[len(invoked):])
+	// Raw shell has its own strict entry contract and its lines are never
+	// parsed as REPL commands. Do not add per-line option validation inside it.
+	if invoked == "shell" {
+		r.cmdRawShell(rest)
+		return
+	}
+	// Resolve command aliases and validate every local option before dispatch,
+	// ensureAgent, background task creation, dialing, or audit writes.
+	in, ierr := parseREPLIntent(invoked, rest)
+	if ierr != nil {
+		fmt.Fprintln(console, redactLongHexForDisplay(ierr.Error()))
+		return
+	}
+	if !in.Implemented {
+		if in.Known {
+			fmt.Fprintf(console, "command %q is not available in the interactive REPL; use the standalone CLI: lyko %s ...\n", redactLongHexForDisplay(invoked), in.Action)
+		} else {
+			fmt.Fprintf(console, "unknown command %q (输入 menu 看引导，help 看命令)\n", redactLongHexForDisplay(invoked))
+		}
+		return
+	}
+	cmd := in.Action
 	switch cmd {
-	case "help", "?":
+	case "help":
 		r.printHelp(rest)
-	case "menu", "wizard":
+	case "menu":
 		r.runGuide()
-	case "nodes", "agents", "list":
+	case "nodes":
 		c := r.getC()
-		c.setAgents(c.awaitAgents(2 * time.Second))
+		c.awaitAgents(2 * time.Second)
 		r.printAgents()
 		r.ed.SetPrompt(r.prompt())
 	case "use":
-		r.cmdUse(strings.TrimSpace(rest))
+		r.cmdUse(strings.Join(in.Args, " "))
 		r.ed.SetPrompt(r.prompt())
-	case "whoami", "status":
+	case "whoami":
 		c := r.getC()
 		if c.cur == "" || c.agentByID(c.cur) == nil {
 			fmt.Fprintln(console, "no active target; use <id> first")
@@ -449,8 +403,7 @@ func (r *replState) handleLine(line string) {
 			}
 		}
 	case "exec":
-		f := parseREPLFlags(rest, true)
-		if f.raw == "" {
+		if in.Body == "" {
 			fmt.Fprintln(console, "usage: exec [--async] [--timeout 60s] [-y] <cmd>")
 			break
 		}
@@ -458,16 +411,16 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		dec := evaluateExec(f.raw)
-		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"])
+		dec := evaluateExec(in.Body)
+		decision, ok := r.confirmGateREPL(dec, c.cur, in.Bools["yes"])
 		if !ok {
 			break
 		}
 		start := time.Now()
-		if f.bools["async"] {
-			res, code := c.execAsync(c.cur, f.raw)
+		if in.Bools["async"] {
+			res, code := c.execAsync(c.cur, in.Body)
 			activeAudit.Log(clientAuditEntry{
-				Source: "repl", Agent: c.cur, Action: "exec_async", Target: f.raw,
+				Source: "repl", Agent: c.cur, Action: "exec_async", Target: in.Body,
 				GateTier: dec.Tier, GateRule: dec.Rule, Decision: decision,
 				OK: code == exitOK, ExitCode: code, ElapsedMs: time.Since(start).Milliseconds(), Error: res.Error,
 			})
@@ -475,26 +428,28 @@ func (r *replState) handleLine(line string) {
 				fmt.Fprintf(console, "job %s started (%s)\n", res.Job, res.State)
 			}
 		} else {
-			r.execStream(f.raw, flagDuration(f, "timeout", 60*time.Second))
+			res := r.execStream(in.Body, in.durationVal("timeout", 60*time.Second))
+			// 远端 err 已由 dispatch 打印；发送失败/超时/^C 取消结果在这里如实提示。
+			if res.status != execStatusRemoteErr && res.errText != "" {
+				repError(res.errText, res.code)
+			}
 			activeAudit.Log(clientAuditEntry{
-				Source: "repl", Agent: c.cur, Action: "exec", Target: f.raw,
+				Source: "repl", Agent: c.cur, Action: "exec", Target: in.Body,
 				GateTier: dec.Tier, GateRule: dec.Rule, Decision: decision,
-				OK: true, ExitCode: exitOK, ElapsedMs: time.Since(start).Milliseconds(),
+				OK: res.code == exitOK && res.errText == "", ExitCode: res.code,
+				ElapsedMs: time.Since(start).Milliseconds(), Error: res.errText,
 			})
 		}
-	case "shell":
-		r.cmdRawShell(rest)
 	case "ls":
-		f := parseREPLFlags(rest, false)
 		if !r.ensureAgent() {
 			break
 		}
 		path := "."
-		if len(f.args) > 0 {
-			path = f.args[0]
+		if len(in.Args) > 0 {
+			path = in.Args[0]
 		}
 		c := r.getC()
-		res, code := c.listDir(c.cur, path, f.bools["r"] || f.bools["recursive"], 30*time.Second)
+		res, code := c.listDir(c.cur, path, in.Bools["recursive"], in.durationVal("timeout", 30*time.Second))
 		if !repError(res.Error, code) {
 			for _, e := range res.Entries {
 				if e.Dir {
@@ -506,85 +461,149 @@ func (r *replState) handleLine(line string) {
 			fmt.Fprintf(console, "(%d entries)\n", res.Count)
 		}
 	case "stat":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 1 || !r.ensureAgent() {
-			if len(f.args) < 1 {
+		if len(in.Args) < 1 || !r.ensureAgent() {
+			if len(in.Args) < 1 {
 				fmt.Fprintln(console, "usage: stat [--hash] <path>")
 			}
 			break
 		}
-		res, code := r.getC().statPath(r.getC().cur, f.args[0], f.bools["hash"], 30*time.Second)
+		res, code := r.getC().statPath(r.getC().cur, in.Args[0], in.Bools["hash"], in.durationVal("timeout", 30*time.Second))
 		if !repError(res.Error, code) {
 			fmt.Fprintf(console, "size=%d dir=%v mtime=%d sha256=%s\n", res.Size, res.Dir, res.MTime, res.SHA256)
 		}
 	case "get":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 1 {
-			fmt.Fprintln(console, "usage: get [-r] [--resume] [--bg] [--parallel N] <remote> [local]")
+		if len(in.Args) < 1 {
+			fmt.Fprintln(console, "usage: get [-r] [--resume] [--bg] [--parallel N] [--tar] [--sync] [--delete] <remote> [local]")
 			break
 		}
 		if !r.ensureAgent() {
 			break
 		}
 		c := r.getC()
-		aid, remote := c.cur, f.args[0]
-		if f.bools["delete"] {
-			dec := evaluateAction("sync-delete", remote)
-			if _, ok := r.confirmGateREPL(dec, aid, f.bools["y"] || f.bools["yes"]); !ok {
+		aid, remote := c.currentAgent(), in.Args[0]
+		local := ""
+		if len(in.Args) >= 2 {
+			local = in.Args[1]
+		}
+		nw := in.intVal("parallel", transferParallel)
+		rec := in.Bools["recursive"]
+		xopts := xferOpts{
+			Resume: in.Bools["resume"], Compress: in.Bools["compress"],
+			Segments: in.intVal("segments", 0), SkipExisting: in.Bools["skip-existing"], Overwrite: in.Bools["overwrite"],
+			Tar: in.Bools["tar"], Sync: in.Bools["sync"], Checksum: in.Bools["checksum"], Delete: in.Bools["delete"],
+			Parallel: nw, AuditSource: "repl",
+			Path: pathPolicy{RelayOnly: in.Bools["relay"], URelayOnly: in.Bools["urelay"]},
+		}
+		opTimeout := in.durationVal("timeout", 10*time.Minute)
+		var xferApproval *approval
+		// F4：--delete 绝不先用 evaluateAction("sync-delete", remote) 以未绑定计划的旧目标放行。
+		// 必须先把显式本地根与远端清单固化为确定性计划，再由门禁确认计划本身
+		// （syncDeletePlanDecision(plan) 绑定 remote/local 根与计划摘要）；--bg 同样先完成
+		// 计划构建与确认，之后后台协程只执行已批准的计划。
+		if xopts.Delete {
+			if !rec || !xopts.Sync || xopts.Tar {
+				fmt.Fprintln(console, "usage: get --delete requires -r --sync and an explicit non-current local directory (not --tar); nothing was deleted")
 				break
 			}
-		}
-		local := ""
-		if len(f.args) >= 2 {
-			local = f.args[1]
-		}
-		nw := f.intVal("parallel", transferParallel)
-		rec := f.bools["r"] || f.bools["recursive"]
-		xopts := xferOpts{
-			Resume: f.bools["resume"], Compress: f.bools["compress"] || f.bools["gzip"] || f.bools["z"],
-			Segments: f.intVal("segments", 0), SkipExisting: f.bools["skip-existing"], Overwrite: f.bools["overwrite"],
-			Tar: f.bools["tar"], Sync: f.bools["sync"], Checksum: f.bools["checksum"], Delete: f.bools["delete"],
-			Parallel: nw,
+			if len(in.Args) < 2 || strings.TrimSpace(local) == "" {
+				fmt.Fprintln(console, "usage: get --delete requires an explicit local directory: get -r --sync --delete <remote> <local>; nothing was deleted")
+				break
+			}
+			plan, perr := c.planSyncDelete(aid, remote, local, opTimeout, xopts)
+			if perr != nil {
+				fmt.Fprintf(console, "[err] sync-delete plan: %s\n", RedactForOutput(perr.Error()))
+				break
+			}
+			xopts.DeletePlan = plan
+			ap, aerr := newApproval(c, r, aid, "sync-delete", remote, local, xopts)
+			if aerr != nil {
+				fmt.Fprintf(console, "[err] sync-delete approval: %s\n", RedactForOutput(aerr.Error()))
+				break
+			}
+			xferApproval = ap
+			dec := syncDeletePlanDecision(plan)
+			if _, ok := r.confirmGateREPL(dec, aid, in.Bools["yes"]); !ok {
+				break
+			}
+			if verr := xferApproval.validateFor("sync-delete", remote, local, xopts); verr != nil {
+				fmt.Fprintf(console, "[err] sync-delete approval invalid: %s\n", RedactForOutput(verr.Error()))
+				break
+			}
+		} else {
+			ap, aerr := newApproval(c, r, aid, "get", remote, local, xopts)
+			if aerr != nil {
+				fmt.Fprintf(console, "[err] get approval: %s\n", RedactForOutput(aerr.Error()))
+				break
+			}
+			xferApproval = ap
 		}
 		runOne := func() string {
+			if xferApproval == nil {
+				return "[get FAILED] approval missing; nothing was sent"
+			}
+			action := "get"
+			if xopts.Delete {
+				action = "sync-delete"
+			}
+			if verr := xferApproval.validateFor(action, remote, local, xopts); verr != nil {
+				return "[get FAILED] approval invalid: " + verr.Error()
+			}
+			if xopts.Delete {
+				res, _ := c.getTreeSyncDelete(aid, remote, local, 0, opTimeout, xopts)
+				if !res.OK {
+					detail := res.Error
+					if len(res.Errors) > 0 {
+						if detail != "" {
+							detail += "; "
+						}
+						detail += strings.Join(res.Errors, "; ")
+					}
+					return "[sync-delete FAILED] " + detail
+				}
+				return fmt.Sprintf("[sync-delete] downloaded %d files, %d bytes -> %s; deleted %d/%d planned, skipped %d",
+					res.Files, res.Bytes, res.Local, res.Deleted, res.DeletePlanned, res.Skipped)
+			}
 			if rec {
-				res, _ := c.getTree(aid, remote, local, 0, 10*time.Minute, xopts)
+				res, _ := c.getTree(aid, remote, local, 0, opTimeout, xopts)
 				if !res.OK {
 					return "[get FAILED] " + strings.Join(res.Errors, "; ")
 				}
-				return fmt.Sprintf("[downloaded %d files, %d bytes -> %s] skipped=%d", res.Files, res.Bytes, res.Local, res.Skipped)
+				msg := fmt.Sprintf("[downloaded %d files, %d bytes -> %s] skipped=%d", res.Files, res.Bytes, res.Local, res.Skipped)
+				if res.PathNote != "" {
+					msg += " (" + res.PathNote + ")"
+				}
+				return msg
 			}
 			loc := local
 			if loc == "" {
 				loc = baseName(remote)
 			}
 			off := int64(0)
-			if f.bools["resume"] {
+			if in.Bools["resume"] {
 				if st, err := os.Stat(loc); err == nil {
 					off = st.Size()
 				}
 			}
-			res, _ := c.getJSON(aid, remote, loc, off, 0, 10*time.Minute, xopts)
+			res, _ := c.getJSON(aid, remote, loc, off, 0, opTimeout, xopts)
 			if !res.OK {
 				return "[get FAILED] " + res.Error
 			}
 			return fmt.Sprintf("[downloaded %d bytes -> %s mode=%s elapsed=%dms]", res.Size, res.Local, res.Mode, res.ElapsedMs)
 		}
-		if f.bools["bg"] {
+		if in.Bools["bg"] {
 			id := atomic.AddInt32(&replBgSeq, 1)
 			atomic.AddInt32(&replBgRun, 1)
 			fmt.Fprintf(console, "[bg #%d started] get %s (提示符可继续输入其它命令，输入 tasks 查看后台数)\n", id, remote)
 			go func() {
 				defer atomic.AddInt32(&replBgRun, -1)
 				msg := runOne()
-				fmt.Fprintf(console, "\n[bg #%d done] %s\n", id, msg)
+				fmt.Fprintf(console, "\n[bg #%d done] %s\n", id, RedactForOutput(msg))
 			}()
 		} else {
-			fmt.Fprintln(console, runOne())
+			fmt.Fprintln(console, RedactForOutput(runOne()))
 		}
 	case "put":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 2 {
+		if len(in.Args) < 2 {
 			fmt.Fprintln(console, "usage: put [-r] [--resume] [--bg] [--parallel N] <local> <remote>")
 			break
 		}
@@ -592,40 +611,68 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		aid, loc, rem := c.cur, f.args[0], f.args[1]
-		nw := f.intVal("parallel", transferParallel)
-		rec := f.bools["r"] || f.bools["recursive"]
+		aid, loc, rem := c.currentAgent(), in.Args[0], in.Args[1]
+		nw := in.intVal("parallel", transferParallel)
+		rec := in.Bools["recursive"]
 		xopts := xferOpts{
-			Resume: f.bools["resume"], Compress: f.bools["compress"] || f.bools["gzip"] || f.bools["z"],
-			Segments: f.intVal("segments", 0), SkipExisting: f.bools["skip-existing"], Overwrite: f.bools["overwrite"],
-			Tar: f.bools["tar"], Sync: f.bools["sync"], Checksum: f.bools["checksum"], Delete: f.bools["delete"],
-			Parallel: nw,
+			Resume: in.Bools["resume"], Compress: in.Bools["compress"],
+			Segments: in.intVal("segments", 0), SkipExisting: in.Bools["skip-existing"], Overwrite: in.Bools["overwrite"],
+			Tar: in.Bools["tar"], Sync: in.Bools["sync"], Checksum: in.Bools["checksum"],
+			Parallel: nw, AuditSource: "repl",
+			Path: pathPolicy{RelayOnly: in.Bools["relay"], URelayOnly: in.Bools["urelay"]},
+		}
+		opTimeout := in.durationVal("timeout", 10*time.Minute)
+		ap, aerr := newApproval(c, r, aid, "put", rem, loc, xopts)
+		if aerr != nil {
+			fmt.Fprintf(console, "[err] put approval: %s\n", RedactForOutput(aerr.Error()))
+			break
 		}
 		runOne := func() string {
-			if rec {
-				res, _ := c.putTree(aid, loc, rem, 0, 10*time.Minute, xopts)
-				if !res.OK {
-					return "[put FAILED] " + strings.Join(res.Errors, "; ")
-				}
-				return fmt.Sprintf("[uploaded %d files, %d bytes -> %s] skipped=%d", res.Files, res.Bytes, res.Remote, res.Skipped)
+			if verr := ap.validateFor("put", rem, loc, xopts); verr != nil {
+				return "[put FAILED] approval invalid: " + verr.Error()
 			}
-			res, _ := c.putJSON(aid, loc, rem, 0, 10*time.Minute, xopts)
+			if rec {
+				// B5/B1: bind the tree approval at the root; putTree validates it
+				// before any remote dispatch and derives per-file approvals that
+				// inherit the frozen connection/target epoch for each putJSON.
+				res, _ := c.putTree(aid, loc, rem, 0, opTimeout, xopts, withPutApproval(ap))
+				if !res.OK {
+					detail := strings.Join(res.Errors, "; ")
+					if res.Error != "" && !strings.Contains(detail, res.Error) {
+						if detail != "" {
+							detail += "; "
+						}
+						detail += res.Error
+					}
+					return "[put FAILED] " + detail
+				}
+				msg := fmt.Sprintf("[uploaded %d files, %d bytes -> %s] skipped=%d", res.Files, res.Bytes, res.Remote, res.Skipped)
+				if res.PathNote != "" {
+					msg += " (" + res.PathNote + ")"
+				}
+				return msg
+			}
+			// B5: pass the REPL approval (target epoch/conn/action/source/target/options)
+			// into the put orchestrator; any target switch before dispatch or
+			// before a fallback makes the operation fail closed with zero new
+			// business requests.
+			res, _ := c.putJSON(aid, loc, rem, 0, opTimeout, xopts, withPutApproval(ap))
 			if !res.OK {
 				return "[put FAILED] " + res.Error
 			}
 			return fmt.Sprintf("[uploaded %d bytes -> %s mode=%s elapsed=%dms]", res.Size, res.Remote, res.Mode, res.ElapsedMs)
 		}
-		if f.bools["bg"] {
+		if in.Bools["bg"] {
 			id := atomic.AddInt32(&replBgSeq, 1)
 			atomic.AddInt32(&replBgRun, 1)
 			fmt.Fprintf(console, "[bg #%d started] put %s (提示符可继续输入其它命令)\n", id, loc)
 			go func() {
 				defer atomic.AddInt32(&replBgRun, -1)
 				msg := runOne()
-				fmt.Fprintf(console, "\n[bg #%d done] %s\n", id, msg)
+				fmt.Fprintf(console, "\n[bg #%d done] %s\n", id, RedactForOutput(msg))
 			}()
 		} else {
-			fmt.Fprintln(console, runOne())
+			fmt.Fprintln(console, RedactForOutput(runOne()))
 		}
 	case "tasks":
 		fmt.Fprintf(console, "[background transfers running: %d]\n", atomic.LoadInt32(&replBgRun))
@@ -634,23 +681,21 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		res, code := c.sysinfo(c.cur, 30*time.Second)
+		res, code := c.sysinfo(c.cur, in.durationVal("timeout", 30*time.Second))
 		if !repError(res.Error, code) {
 			fmt.Fprintln(console, string(res.Sysinfo))
 		}
 	case "screenshot":
-		f := parseREPLFlags(rest, false)
 		if !r.ensureAgent() {
 			break
 		}
 		c := r.getC()
-		res, code := c.screenshot(c.cur, strings.Join(f.args, " "), flagDuration(f, "timeout", 60*time.Second))
+		res, code := c.screenshot(c.cur, strings.Join(in.Args, " "), in.durationVal("timeout", 60*time.Second))
 		if !repError(res.Error, code) {
 			fmt.Fprintf(console, "[screenshot] %s (%d bytes)\n", res.Path, res.Size)
 		}
 	case "pf":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) >= 1 && (f.args[0] == "stop" || f.args[0] == "close") {
+		if len(in.Args) >= 1 && (in.Args[0] == "stop" || in.Args[0] == "close") {
 			if curPfSess != nil {
 				curPfSess.close()
 				fmt.Fprintln(console, "[pf] 已请求停止")
@@ -661,11 +706,11 @@ func (r *replState) handleLine(line string) {
 		}
 		var specs []pfSpec
 		bad := false
-		for mode, list := range map[string][]string{"L": f.lists["L"], "R": f.lists["R"], "D": f.lists["D"]} {
-			for _, s := range list {
+		for _, mode := range []string{"L", "R", "D"} {
+			for _, s := range in.Lists[mode] {
 				sp, err := parsePfSpec(mode, s)
 				if err != nil {
-					fmt.Fprintln(console, "error:", err)
+					fmt.Fprintln(console, "error:", RedactForOutput(err.Error()))
 					bad = true
 					break
 				}
@@ -692,14 +737,13 @@ func (r *replState) handleLine(line string) {
 			})
 			curPfSess = nil
 			if err != nil {
-				fmt.Fprintf(console, "\n[bg #%d pf FAILED] %v\n", id, err)
+				fmt.Fprintf(console, "\n[bg #%d pf FAILED] %s\n", id, RedactForOutput(err.Error()))
 			} else {
 				fmt.Fprintf(console, "\n[bg #%d pf 已结束]\n", id)
 			}
 		}()
 	case "vnc":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) >= 1 && f.args[0] == "stop" {
+		if len(in.Args) >= 1 && in.Args[0] == "stop" {
 			if curVncViewer != nil {
 				curVncViewer.stopOnce.Do(func() { close(curVncViewer.stop) })
 				fmt.Fprintln(console, "[vnc] 已请求停止")
@@ -713,28 +757,29 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		opts := vncOpts{
-			FPS:      f.intVal("fps", 10),
-			Q:        f.intVal("q", f.intVal("quality", 45)),
+			FPS:      in.intVal("fps", 10),
+			Q:        in.intVal("quality", 45),
 			Scale:    0.6,
-			ViewOnly: f.bools["view"],
-			Port:     f.intVal("port", 0),
-			Timeout:  flagDuration(f, "timeout", 2*time.Hour),
+			ViewOnly: in.Bools["view"],
+			Port:     in.intVal("port", 0),
+			Timeout:  in.durationVal("timeout", 2*time.Hour),
 		}
-		if s := f.values["scale"]; s != "" {
+		if s := in.Values["scale"]; s != "" {
 			if v, err := strconv.ParseFloat(s, 64); err == nil && v >= 0.25 && v <= 1 {
 				opts.Scale = v
 			}
 		}
 		id := atomic.AddInt32(&replBgSeq, 1)
 		atomic.AddInt32(&replBgRun, 1)
-		fmt.Fprintf(console, "[bg #%d started] vnc %s（浏览器将自动打开；关闭查看器页面或输入 vnc stop 结束）\n", id, c.cur)
+		agentID := c.cur
+		fmt.Fprintf(console, "[bg #%d started] vnc %s（浏览器将自动打开；关闭查看器页面或输入 vnc stop 结束）\n", id, agentID)
 		go func() {
 			defer atomic.AddInt32(&replBgRun, -1)
-			err := c.vncOpen(c.cur, opts, func(f2 string, a ...interface{}) {
+			err := c.vncOpen(agentID, opts, func(f2 string, a ...interface{}) {
 				fmt.Fprintf(console, f2+"\n", a...)
 			})
 			if err != nil {
-				fmt.Fprintf(console, "\n[bg #%d vnc FAILED] %v\n", id, err)
+				fmt.Fprintf(console, "\n[bg #%d vnc FAILED] %s\n", id, RedactForOutput(err.Error()))
 			} else {
 				fmt.Fprintf(console, "\n[bg #%d vnc 会话结束]\n", id)
 			}
@@ -744,7 +789,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		res, code := c.listJobs(c.cur, 15*time.Second)
+		res, code := c.listJobs(c.cur, in.durationVal("timeout", 15*time.Second))
 		if !repError(res.Error, code) {
 			if len(res.Jobs) == 0 {
 				fmt.Fprintln(console, "(no jobs)")
@@ -757,8 +802,7 @@ func (r *replState) handleLine(line string) {
 			}
 		}
 	case "joblog":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 1 {
+		if len(in.Args) < 1 {
 			fmt.Fprintln(console, "usage: joblog <job> [--follow] [--timeout 60s]")
 			break
 		}
@@ -766,11 +810,11 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		overall := flagDuration(f, "timeout", 60*time.Second)
-		if f.bools["follow"] {
+		overall := in.durationVal("timeout", 60*time.Second)
+		if in.Bools["follow"] {
 			overall = 0 // follow 默认等到 job 结束
 		}
-		res, code := c.jobLog(c.cur, f.args[0], f.bools["follow"], overall, 1<<20)
+		res, code := c.jobLog(c.cur, in.Args[0], in.Bools["follow"], overall, 1<<20)
 		if !repError(res.Error, code) {
 			if res.Stdout != "" {
 				fmt.Fprintln(console, strings.TrimRight(res.Stdout, "\r\n"))
@@ -785,8 +829,7 @@ func (r *replState) handleLine(line string) {
 			fmt.Fprintf(console, "[job %s %s]\n", res.Job, state)
 		}
 	case "jobkill":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 1 {
+		if len(in.Args) < 1 {
 			fmt.Fprintln(console, "usage: jobkill <job>")
 			break
 		}
@@ -794,22 +837,21 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		res, code := c.jobKill(c.cur, f.args[0], 15*time.Second)
+		res, code := c.jobKill(c.cur, in.Args[0], in.durationVal("timeout", 15*time.Second))
 		if !repError(res.Error, code) {
 			fmt.Fprintf(console, "job %s: %s\n", res.Job, res.State)
 		}
 	case "clip":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 1 || (f.args[0] != "get" && f.args[0] != "set") {
+		if len(in.Args) < 1 || (in.Args[0] != "get" && in.Args[0] != "set") {
 			fmt.Fprintln(console, "usage: clip get | clip set <文本>")
 			break
 		}
 		if !r.ensureAgent() {
 			break
 		}
-		op := f.args[0]
-		txt := strings.TrimSpace(strings.Join(f.args[1:], " "))
-		res, code := r.getC().clipOp(r.getC().cur, op, txt, 15*time.Second)
+		op := in.Args[0]
+		txt := strings.TrimSpace(strings.Join(in.Args[1:], " "))
+		res, code := r.getC().clipOp(r.getC().cur, op, txt, in.durationVal("timeout", 15*time.Second))
 		if !repError(res.Error, code) {
 			if op == "get" {
 				fmt.Fprintln(console, res.Text)
@@ -822,7 +864,7 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		res, code := c.doPingJSON(c.cur, 5*time.Second)
+		res, code := c.doPingJSON(c.cur, in.durationVal("timeout", 5*time.Second))
 		if !repError(res.Error, code) {
 			fmt.Fprintf(console, "%s rtt %dms\n", res.Agent, res.RttMs)
 		}
@@ -832,11 +874,11 @@ func (r *replState) handleLine(line string) {
 		}
 		c := r.getC()
 		dec := evaluateAction("elevate", c.cur)
-		decision, ok := r.confirmGateREPL(dec, c.cur, false)
+		decision, ok := r.confirmGateREPL(dec, c.cur, in.Bools["yes"])
 		if !ok {
 			break
 		}
-		res, code := c.doElevateJSON(c.cur, 10*time.Second)
+		res, code := c.doElevateJSON(c.cur, in.durationVal("timeout", 10*time.Second))
 		activeAudit.Log(clientAuditEntry{
 			Source: "repl", Agent: c.cur, Action: "elevate", GateTier: dec.Tier, GateRule: dec.Rule,
 			Decision: decision, OK: code == exitOK, ExitCode: code, Error: res.Error,
@@ -845,8 +887,7 @@ func (r *replState) handleLine(line string) {
 			fmt.Fprintf(console, "[elevate] %s\n", res.Message)
 		}
 	case "update":
-		f := parseREPLFlags(rest, false)
-		if len(f.args) < 1 {
+		if len(in.Args) < 1 {
 			fmt.Fprintln(console, "usage: update <本地 lykod.exe>")
 			break
 		}
@@ -854,14 +895,14 @@ func (r *replState) handleLine(line string) {
 			break
 		}
 		c := r.getC()
-		dec := evaluateAction("update", f.args[0])
-		decision, ok := r.confirmGateREPL(dec, c.cur, f.bools["y"] || f.bools["yes"])
+		dec := evaluateAction("update", in.Args[0])
+		decision, ok := r.confirmGateREPL(dec, c.cur, in.Bools["yes"])
 		if !ok {
 			break
 		}
-		res, code := c.doUpdate(c.cur, f.args[0], 3*time.Minute)
+		res, code := c.doUpdate(c.cur, in.Args[0], in.durationVal("timeout", 3*time.Minute))
 		activeAudit.Log(clientAuditEntry{
-			Source: "repl", Agent: c.cur, Action: "update", Target: f.args[0], GateTier: dec.Tier, GateRule: dec.Rule,
+			Source: "repl", Agent: c.cur, Action: "update", Target: in.Args[0], GateTier: dec.Tier, GateRule: dec.Rule,
 			Decision: decision, OK: code == exitOK, ExitCode: code, Error: res.Error,
 		})
 		if !repError(res.Error, code) {
@@ -870,24 +911,27 @@ func (r *replState) handleLine(line string) {
 	case "keys":
 		r.cmdKeys()
 	case "revoke":
-		target := strings.TrimSpace(rest)
+		target := in.RawTarget
 		if target == "" {
 			fmt.Fprintln(console, "usage: revoke <label或key前缀>")
 			break
 		}
-		dec := evaluateAction("revoke", target)
-		decision, ok := r.confirmGateREPL(dec, "", false)
+		// Gate/display/audit copies are built for the revoke operation type;
+		// cmdRevoke still sends the exact original target to the hub.
+		shown := revokeDisplayTarget(target)
+		dec := evaluateAction("revoke", shown)
+		decision, ok := r.confirmGateREPL(dec, "", in.Bools["yes"])
 		if !ok {
 			break
 		}
-		r.cmdRevoke(target)
+		outcome := r.cmdRevoke(target)
 		activeAudit.Log(clientAuditEntry{
-			Source: "repl", Action: "revoke", Target: target, GateTier: dec.Tier, GateRule: dec.Rule,
-			Decision: decision, OK: true, ExitCode: exitOK,
+			Source: "repl", Action: "revoke", Target: shown, GateTier: dec.Tier, GateRule: dec.Rule,
+			Decision: decision, OK: outcome.ok, ExitCode: outcome.code, Error: outcome.errText,
 		})
 	case "history":
-		arg := strings.TrimSpace(rest)
-		if arg == "clear" || arg == "-c" {
+		arg := strings.TrimSpace(strings.Join(in.Args, " "))
+		if arg == "clear" || in.Bools["c"] {
 			r.ed.ClearHistory()
 			fmt.Fprintln(console, "[history cleared]")
 		} else {
@@ -904,18 +948,18 @@ func (r *replState) handleLine(line string) {
 				fmt.Fprintln(console, ln)
 			}
 		}
-	case "clear", "cls":
+	case "clear":
 		r.clearScreen()
 	case "reconnect":
 		r.reconnect(true)
-	case "stop", "bye":
+	case "stop":
 		c := r.getC()
 		if c.cur == "" {
 			fmt.Fprintln(console, "no target; use <id> first")
 			break
 		}
 		dec := evaluateAction("stop", c.cur)
-		decision, ok := r.confirmGateREPL(dec, c.cur, false)
+		decision, ok := r.confirmGateREPL(dec, c.cur, in.Bools["yes"])
 		if !ok {
 			break
 		}
@@ -927,12 +971,12 @@ func (r *replState) handleLine(line string) {
 		if code == exitOK {
 			fmt.Fprintf(console, "[stop] %s is offline\n", res.Agent)
 		} else {
-			fmt.Fprintln(console, "stop:", res.Error)
+			fmt.Fprintln(console, "stop:", RedactForOutput(res.Error))
 		}
-	case "quit", "exit":
+	case "quit":
 		r.quit = true
 	default:
-		fmt.Fprintf(console, "unknown command %q (输入 menu 看引导，help 看命令)\n", cmd)
+		fmt.Fprintf(console, "unknown command %q (输入 menu 看引导，help 看命令)\n", redactLongHexForDisplay(invoked))
 	}
 }
 
@@ -971,15 +1015,16 @@ func (r *replState) cmdUse(arg string) {
 		arg = r.prev
 	}
 	if arg == "" {
-		if c.cur == "" {
+		cur := c.currentAgent()
+		if cur == "" {
 			fmt.Fprintf(console, "current: (none)  online: %s\n", c.ids())
 			return
 		}
 		st := "online"
-		if c.agentByID(c.cur) == nil {
+		if c.agentByID(cur) == nil {
 			st = "offline"
 		}
-		fmt.Fprintf(console, "current: %s (%s)  online: %s\n", c.cur, st, c.ids())
+		fmt.Fprintf(console, "current: %s (%s)  online: %s\n", cur, st, c.ids())
 		return
 	}
 	var hit []string
@@ -994,40 +1039,42 @@ func (r *replState) cmdUse(arg string) {
 	}
 	switch len(hit) {
 	case 0:
-		fmt.Fprintf(console, "use: no online agent %q (online: %s; run 'agents' to refresh)\n", arg, c.ids())
+		fmt.Fprintf(console, "use: no online agent %q (online: %s; run 'agents' to refresh)\n", RedactForOutput(arg), c.ids())
 	case 1:
-		if c.cur != "" && c.cur != hit[0] {
-			r.prev = c.cur
+		cur := c.currentAgent()
+		if cur != "" && cur != hit[0] {
+			r.prev = cur
 		}
-		c.cur = hit[0]
-		fmt.Fprintf(console, "using %s\n", c.cur)
+		c.setCurrentAgent(hit[0])
+		fmt.Fprintf(console, "using %s\n", c.currentAgent())
 	default:
-		fmt.Fprintf(console, "use: %q is ambiguous: %s\n", arg, strings.Join(hit, ", "))
+		fmt.Fprintf(console, "use: %q is ambiguous: %s\n", RedactForOutput(arg), strings.Join(hit, ", "))
 	}
 }
 
 func (r *replState) ensureAgent() bool {
 	c := r.getC()
 	list := c.agentSnapshot()
-	if c.cur != "" {
-		if c.agentByID(c.cur) != nil {
+	cur := c.currentAgent()
+	if cur != "" {
+		if c.agentByID(cur) != nil {
 			return true
 		}
 		if len(list) == 1 {
-			fmt.Fprintf(console, "(%s is offline; switched to %s)\n", c.cur, list[0].ID)
-			c.cur = list[0].ID
+			fmt.Fprintf(console, "(%s is offline; switched to %s)\n", cur, list[0].ID)
+			c.setCurrentAgent(list[0].ID)
 			r.ed.SetPrompt(r.prompt())
 			return true
 		}
 		if len(list) == 0 {
-			fmt.Fprintf(console, "%s is offline and no agent is online\n", c.cur)
+			fmt.Fprintf(console, "%s is offline and no agent is online\n", cur)
 			return false
 		}
-		fmt.Fprintf(console, "%s is offline; pick one with: use <id>  (online: %s)\n", c.cur, c.ids())
+		fmt.Fprintf(console, "%s is offline; pick one with: use <id>  (online: %s)\n", cur, c.ids())
 		return false
 	}
 	if len(list) == 1 {
-		c.cur = list[0].ID
+		c.setCurrentAgent(list[0].ID)
 		r.ed.SetPrompt(r.prompt())
 		return true
 	}
@@ -1061,7 +1108,7 @@ func (r *replState) printHelp(arg string) {
 			fmt.Fprintln(console, line)
 			return
 		}
-		fmt.Fprintf(console, "unknown command %q\n", arg)
+		fmt.Fprintf(console, "unknown command %q\n", RedactForOutput(arg))
 		return
 	}
 	fmt.Fprintln(console, "commands (输入 menu 打开新手引导；help <命令> 看单条用法):")
@@ -1213,93 +1260,324 @@ func commonPrefix(list []string) string {
 
 // ---------- 流式执行 + Ctrl-C / 超时中断 ----------
 
-func (r *replState) execStream(cmd string, timeout time.Duration) {
-	c := r.getC()
-	id := c.nextID("e")
-	agent := c.cur
-	stop := r.watchCancel(agent, id, timeout)
-	defer stop()
-	c.send(&wa.Msg{T: "exec", Agent: agent, ID: id, Cmd: cmd})
-	c.waitFor(id)
+// replExecResult 是一次 REPL 流式 exec 的结论：与 doExecJSON 对齐的“请求是否发出、
+// 取消处于哪个阶段、终态是否确认、远端是否可能仍在运行”语义，用于真实提示与审计。
+// 终态判定来自共享的 exec_state.go（reduceExec），不再有 REPL 专属的第二套逻辑。
+// stdout/stderr/truncated 仅作为同包测试的 parity 观测字段，不进入审计或 JSON 输出。
+type replExecResult struct {
+	code          int
+	errText       string
+	status        string
+	request       string
+	cancel        string
+	terminal      bool
+	resultUnknown bool
+	exit          *int
+	stdout        string
+	stderr        string
+	truncated     bool
 }
 
-// watchCancel 在命令执行期间监听 Ctrl-C（及超时），向 agent 发 kill 并注入本地 cancel 帧让 waitFor 立刻返回；
-// 其他按键退回行编辑器，不丢输入。
-func (r *replState) watchCancel(agentID, execID string, timeout time.Duration) func() {
+const replExecInterrupted = "interrupted"
+
+// replExecMaxOut 是 REPL exec 的输出保留上限，默认与 CLI（1<<20）一致；
+// 仅测试可缩短以验证与 CLI 相同的截断规则。
+var replExecMaxOut = 1 << 20
+
+func (r *replState) execStream(cmd string, timeout time.Duration) replExecResult {
+	c := r.getC()
+	id := c.nextRequestID("e")
+	agent := c.cur
+	maxOut := replExecMaxOut
+	// One explicit budget covers the write-queue/write and the reply wait below;
+	// timeout<=0 keeps the legacy explicit-unlimited meaning (REPL --timeout 0).
+	budget := c.budgetFrom(timeout, true)
+	// Register the request subscription before sending; terminal handling lives
+	// only on this subscription (no second msgCh terminal path).
+	sub, oerr := c.openRequest(id, agent, "out", "eout", "err", "exit", "kill")
+	if oerr != nil {
+		return execStateRegisterFailed(oerr, maxOut, budget.total, execCancelConfirmWait).toReplResult("", "")
+	}
+	defer sub.release()
+	if delivery, err := c.sendTracked(context.Background(), budget, &wa.Msg{T: "exec", Agent: agent, ID: id, Cmd: cmd}); err != nil {
+		return execStateSendFailed(delivery, err, budget, maxOut, budget.total, execCancelConfirmWait).toReplResult("", "")
+	}
+	events, stop := r.watchCancel(budget)
+	defer stop()
+	return c.waitFor(id, agent, sub, budget, events, maxOut)
+}
+
+// watchCancel 在命令执行期间监听 Ctrl-C（及超时），只把取消事件交给执行循环；
+// 不再自行发送 kill、注入 cancel_local 或打印 “command killed”。其余按键退回编辑器，不丢输入。
+func (r *replState) watchCancel(b waitBudget) (<-chan string, func()) {
 	done := make(chan struct{})
+	events := make(chan string, 1)
 	var once sync.Once
 	stop := func() { once.Do(func() { close(done) }) }
 	go func() {
 		var timer <-chan time.Time
-		if timeout > 0 {
-			t := time.NewTimer(timeout)
-			defer t.Stop()
-			timer = t.C
+		var timerStop func()
+		if b.kind == budgetDeadline {
+			t := b.clock().After(b.remaining())
+			timerStop = func() { t.Stop() }
+			timer = t.C()
 		}
-		c := r.getC()
-		cancel := func(reason string) {
-			c.send(&wa.Msg{T: "kill", Agent: agentID, ID: execID})
+		defer func() {
+			if timerStop != nil {
+				timerStop()
+			}
+		}()
+		var inCh <-chan byte
+		if r.ed != nil {
+			inCh = r.ed.inCh
+		}
+		emit := func(reason string) {
 			select {
-			case c.msgCh <- wa.Msg{T: "cancel_local", ID: execID}:
+			case events <- reason:
 			default:
 			}
-			fmt.Fprintln(console, reason)
-			stop()
 		}
 		for {
 			select {
 			case <-done:
 				return
 			case <-timer:
-				cancel(fmt.Sprintf("[timeout %s; command killed]", timeout))
+				emit("timeout")
 				return
-			case b, ok := <-r.ed.inCh:
+			case b, ok := <-inCh:
 				if !ok {
 					return
 				}
 				if b == 3 {
-					cancel("^C [killed]")
+					emit("interrupt")
 					return
 				}
-				r.ed.unread(b)
+				if r.ed != nil {
+					r.ed.unread(b)
+				}
 			}
 		}
 	}()
-	return stop
+	return events, stop
+}
+
+func killStatusText(m wa.Msg) string {
+	msg := strings.TrimSpace(m.Msg)
+	switch m.State {
+	case "cancel_requested":
+		if msg == "" {
+			msg = "cancel requested"
+		}
+		return msg + " (termination not yet confirmed)"
+	case "already_exited":
+		return "agent reports command already exited"
+	case "kill_failed":
+		if msg == "" {
+			msg = "unknown error"
+		}
+		return "cancel failed: " + msg
+	case "not_found":
+		return "agent has no running command for this request"
+	}
+	if msg != "" {
+		return msg
+	}
+	if m.State != "" {
+		return m.State
+	}
+	return "cancel status received"
 }
 
 func (c *ctl) dispatch(m wa.Msg) {
 	switch m.T {
 	case "agents":
-		c.setAgents(m.List)
+		// routeMsg already applied this notification in receive order.
 	case "cancel_local":
-		// watchCancel 注入的本地取消标记，不打印
+		// 兼容旧版本注入的本地取消标记，不打印
 	case "out":
 		fmt.Fprint(console, m.D)
 	case "eout":
 		fmt.Fprint(console, m.E)
 	case "exit":
 		fmt.Fprintf(console, "\n[exit %d]\n", m.Code)
+	case "kill":
+		// 节点的取消回执只说明“已请求/已失败/已退出”，不是本端臆断的终止结论。
+		fmt.Fprintf(console, "\n[kill] %s\n", redactLongHexForDisplay(killStatusText(m)))
 	case "sout":
 		// 非 raw Shell 等待流不接受 shell 输出；迟到消息由 REPL 主状态机按 shellID 过滤或丢弃。
 	case "shell_exit":
 		// 同上：避免已关闭会话的迟到退出消息污染后续 exec 输出。
 	case "err":
-		fmt.Fprintf(console, "\n[err] %s\n", m.Msg)
+		fmt.Fprintf(console, "\n[err] %s\n", redactLongHexForDisplay(m.Msg))
 	case "msg":
-		fmt.Fprintf(console, "\n[agent] %s\n", m.Msg)
+		fmt.Fprintf(console, "\n[agent] %s\n", redactLongHexForDisplay(m.Msg))
 	}
 }
 
-func (c *ctl) waitFor(id string) {
-	for {
-		m, ok := <-c.msgCh
-		if !ok {
+// waitForAfterDrainHook 仅测试注入：waitFor 每次 drain 之后、进入 select 之前
+// 调用，用于确定性地在 drain→select 窗口投递最后的 exit/err/kill 帧，验证不会
+// 丢失唤醒。生产为 nil。
+var waitForAfterDrainHook func()
+
+// waitFor 等待一次 REPL exec 的终态。它只把订阅帧与本地截止/中断事件喂给共享的
+// reduceExec；正常阶段流式展示输出并在 exit/err 结束，超时/^C 时通过归并效果
+// 发送唯一一次 kill，并在独立 grace 内处理 kill 回执/exit 终态。
+// 超时始终以 exitTimeout(3) 结束；发送失败/断线/取消确认情况写入返回值供审计。
+//
+// 截止点到达后先走超时/中断分支（B3 审计 L2），不再把此刻之后到达或持续流中的
+// 帧当作正常成功；宽限内可信终态只补充取消信息，保留原超时/中断退出码。
+// 每轮 select 前先快照 changed 再 drain，确保 drain→select 窗口内投递的终态帧
+// 会关闭旧通道并唤醒（task-30 lost-wakeup 修复）。
+func (c *ctl) waitFor(id, agentID string, sub *request, budget waitBudget, events <-chan string, maxOut int) replExecResult {
+	state := newExecState(maxOut, budget.total, execCancelConfirmWait)
+	state.request = reqSent
+	var outBuf, errBuf strings.Builder
+	var graceTimer budgetTimer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	finish := func() replExecResult {
+		return state.toReplResult(outBuf.String(), errBuf.String())
+	}
+	// showOutput 只展示归并器接受的（截断后）输出，与 CLI 写入缓冲的内容一致；
+	// 非输出帧仍由原有 dispatch 展示（exit/kill/err 的展示格式不变）。
+	showOutput := func(eff execEffect) {
+		if eff.kind != execEffectOutput {
 			return
 		}
-		c.dispatch(m)
-		if m.ID == id && (m.T == "exit" || m.T == "fend" || m.T == "err" || m.T == "cancel_local") {
+		if eff.stream == "out" {
+			outBuf.WriteString(eff.text)
+			if eff.text != "" {
+				c.dispatch(wa.Msg{T: "out", D: eff.text})
+			}
 			return
+		}
+		errBuf.WriteString(eff.text)
+		if eff.text != "" {
+			c.dispatch(wa.Msg{T: "eout", E: eff.text})
 		}
 	}
+	// processMsg 把一条订阅帧送进归并器；输出走 effect（统一截断+展示），终态
+	// 帧先按原样展示一次再归并。
+	processMsg := func(m wa.Msg) bool {
+		if m.T != "out" && m.T != "eout" {
+			c.dispatch(m)
+		}
+		st, eff := reduceExec(state, execEventFromMsg(&m))
+		state = st
+		showOutput(eff)
+		return state.done
+	}
+	// drainQueued 只读取此刻已入队的帧；主预算已到截止点且尚未取消时停止继续
+	// 消费，交给主循环按超时分支结算（不把持续流帧当作超时后的成功结果）。
+	drainQueued := func() (bool, error) {
+		for {
+			if !state.cancelling && budget.kind == budgetDeadline && budget.expired() {
+				return false, nil
+			}
+			m, ok, derr := sub.tryRecv()
+			if derr != nil {
+				return false, derr
+			}
+			if !ok {
+				return false, nil
+			}
+			if processMsg(*m) {
+				return true, nil
+			}
+		}
+	}
+	// triggerDeadline 进入取消阶段：归并器保证只发出一次 SendCancel 效果，
+	// 这里执行唯一的 kill 写入并按结果启动独立 grace 计时。
+	triggerDeadline := func(reason execCancelReason) bool {
+		st, eff := reduceExec(state, execEvent{kind: execEvDeadline, reason: reason})
+		state = st
+		if eff.kind == execEffectSendCancel {
+			grace, arm := c.execSendCancel(&state, agentID, id)
+			if arm && !state.done {
+				graceTimer = grace.clock().After(grace.remaining())
+				graceC = graceTimer.C()
+			}
+		}
+		return state.done
+	}
+
+	for !state.done {
+		// Snapshot the wake-up channel BEFORE draining: a frame delivered during
+		// or after the drain closes this snapshot and wakes the select below. The
+		// previous drain-then-changedChan order could observe the newly-created
+		// open channel and miss the queued final exit/err/kill forever (timeout 0)
+		// or until the timeout fired.
+		changed := sub.changedChan()
+		// 主截止已到：先走超时分支（即使此刻已有帧入队/持续输出仍在到达），
+		// 已入队帧在取消阶段按归并规则处理，绝不按正常成功返回。
+		if !state.cancelling && budget.kind == budgetDeadline && budget.expired() {
+			events = nil
+			if triggerDeadline(execCancelTimeout) {
+				return finish()
+			}
+			continue
+		}
+		if done, derr := drainQueued(); derr != nil {
+			state, _ = reduceExec(state, execEvent{kind: execEvStreamFailed, text: derr.Error()})
+			return finish()
+		} else if done {
+			return finish()
+		}
+		if hook := waitForAfterDrainHook; hook != nil {
+			hook()
+		}
+		select {
+		case <-changed:
+		case <-c.doneCh:
+			if done, derr := drainQueued(); derr != nil {
+				state, _ = reduceExec(state, execEvent{kind: execEvStreamFailed, text: derr.Error()})
+				return finish()
+			} else if done {
+				return finish()
+			}
+			if !state.cancelling && budget.kind == budgetDeadline && budget.expired() {
+				// 截止与断线同时到达：先走超时分支（kill 写入会因断线失败并被
+				// 记录为未发送/结果未知），保留 exitTimeout。
+				if triggerDeadline(execCancelTimeout) {
+					return finish()
+				}
+				continue
+			}
+			state, _ = reduceExec(state, execEvent{kind: execEvDisconnect})
+		case ev, ok := <-events:
+			if !ok || ev == "" {
+				events = nil
+				continue
+			}
+			if state.cancelling {
+				events = nil
+				continue
+			}
+			events = nil
+			reason := execCancelTimeout
+			if ev == "interrupt" {
+				reason = execCancelInterrupt
+			}
+			// 终态/超时/中断同时到达：先进入取消阶段（发送唯一一次 kill），
+			// 已入队或宽限内到达的可信终态随后由归并器确认为 cancelConfirmed，
+			// 但退出码/状态保留原超时或中断语义。
+			if triggerDeadline(reason) {
+				return finish()
+			}
+		case <-graceC:
+			if done, derr := drainQueued(); derr != nil {
+				state, _ = reduceExec(state, execEvent{kind: execEvStreamFailed, text: derr.Error()})
+				return finish()
+			} else if done {
+				return finish()
+			}
+			state, _ = reduceExec(state, execEvent{kind: execEvGraceExpired})
+		}
+	}
+	return finish()
 }

@@ -337,31 +337,44 @@ func hiddenAttr() *syscall.SysProcAttr {
 // ---------- agent ----------
 
 type upload struct {
-	f     *os.File
-	p     string
-	pw    *io.PipeWriter // tarput 流式解包用
-	done  chan error
-	h     hash.Hash // tarput 线上字节 sha256
-	total int64
+	f    uploadFile
+	p    string
+	pw   *io.PipeWriter // tarput 流式解包用
+	pr   *io.PipeReader // tarput 读端，失败/断线/闲置时关闭以终止解包协程
+	done chan error
+	h    hash.Hash // tarput 线上字节 sha256
+
+	// mu 保护以下上传状态（handleChunk/handleFend 与回收协程并发访问）。
+	mu         sync.Mutex
+	total      int64  // 已写入暂存的字节数（续传时含已保留前缀）；tarput 为线字节数
+	stage      string // 同目录唯一暂存文件（普通上传）或隔离暂存目录（tarput）
+	expected   string // 期望的最终整文件/整 tar 线字节 sha256（空=对端未提供）
+	expectSize int64
+	expectSet  bool
+	baseline   wa.FileSnapshot // put 开始时由共享 FileCommit 捕获的目标基线（含摘要）；提交时比较
+	lastActive time.Time
+	closed     bool
+	failed     bool
 }
 
 type agent struct {
-	conn     *websocket.Conn
-	mu       sync.Mutex
-	shells   map[string]*exec.Cmd
-	shellIn  map[string]io.WriteCloser
-	execs    map[string]*exec.Cmd
-	uploads  map[string]*upload
-	jobs     map[string]*job
-	id       string
-	host     string
-	stunAddr string
-	readOnly bool
-	noShell  bool
-	p2p      map[string]*p2pSess
-	hiQ      chan []byte
-	loQ      chan []byte
-	wDone    chan struct{}
+	conn      *websocket.Conn
+	mu        sync.Mutex
+	shells    map[string]*exec.Cmd
+	shellIn   map[string]io.WriteCloser
+	execs     map[string]*exec.Cmd
+	uploads   map[string]*upload
+	jobs      map[string]*job
+	id        string
+	host      string
+	stunAddr  string
+	readOnly  bool
+	noShell   bool
+	p2p       map[string]*p2pSess
+	committer *wa.FileCommitter // 唯一 FileCommit 实例（普通文件暂存/校验/提交/清理）；测试注入 FileCommitOps
+	hiQ       chan []byte
+	loQ       chan []byte
+	wDone     chan struct{}
 }
 
 func (a *agent) stunServer() string {
@@ -371,13 +384,20 @@ func (a *agent) stunServer() string {
 // send 只入队不做 socket I/O：控制/信令帧走高优先级队列 hiQ，
 // 只有大体积 fchunk 走低优先级队列 loQ（队列满则给调用方背压）。
 // 写协程永远先排空 hiQ 再写 loQ，大文件传输期间 ping/exec/p2p 信令不会被饿住。
-func (a *agent) send(m *wa.Msg) {
+// send 返回是否成功入队；连接/写协程已结束时返回 false，供文件发送/接收路径及时终止。
+func (a *agent) send(m *wa.Msg) bool {
 	b := wa.EncodeMsg(m)
 	a.mu.Lock()
 	conn, hi, lo, wd := a.conn, a.hiQ, a.loQ, a.wDone
 	a.mu.Unlock()
 	if conn == nil || wd == nil {
-		return
+		return false
+	}
+	// 写协程已结束（连接断开）：不再入队，让文件发送/接收路径及时终止。
+	select {
+	case <-wd:
+		return false
+	default:
 	}
 	// 文件流（fbegin/fchunk/fend）与 vframe/pfdata 大数据走同一个 FIFO 低优先级队列，
 	// 否则 fend 走 hiQ 会插队到 fchunk 前面导致接收方校验失败；其余控制信令走 hiQ。
@@ -387,7 +407,9 @@ func (a *agent) send(m *wa.Msg) {
 	}
 	select {
 	case q <- b:
+		return true
 	case <-wd:
+		return false
 	}
 }
 
@@ -545,7 +567,7 @@ func (a *agent) handle(m *wa.Msg) {
 	case "fchunk":
 		a.handleChunk(m.ID, m.D)
 	case "fend":
-		a.handleFend(m.ID)
+		a.handleFend(m)
 	case "chtimes":
 		a.doChtimes(m)
 	case "p2p":
@@ -556,7 +578,7 @@ func (a *agent) handle(m *wa.Msg) {
 		go a.doStat(m)
 	// 更新
 	case "update_stage":
-		a.doUpdateStage(m.ID)
+		a.doUpdateStage(m)
 	case "update_apply":
 		a.doUpdateApply(m)
 	// 诊断
@@ -701,6 +723,7 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 	loQ := make(chan []byte, 256)
 	wDone := make(chan struct{})
 	go runWriter(c, hiQ, loQ, wDone)
+	startUploadJanitor(a)
 	a.mu.Lock()
 	a.conn = c
 	a.hiQ, a.loQ, a.wDone = hiQ, loQ, wDone
@@ -719,16 +742,16 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 		// P2P 数据面走独立 UDP 直连/UDP 中继，WSS 重连后信令 done/file 仍可通过新连接收发，
 		// 由 agent 侧 75s 空闲 janitor 负责回收闲置 P2P 通道。
 		a.mu.Unlock()
-		// 断线后清掉残留的子进程与 vnc 会话/端口转发，避免孤儿进程与残留监听堆积
+		// 断线后关闭全部上传句柄/解包管道并删除暂存文件，避免句柄、临时文件与协程残留。
+		a.cleanupUploadsOnDisconnect()
+		// 断线后清掉残留的子进程树与 vnc 会话/端口转发，避免孤儿进程与残留监听堆积。
+		// killTree（taskkill /F /T /PID）会连同子进程一起清理；只杀直接进程会留下
+		// 继续占用 stdout/stderr 管道的孙进程，导致 exec/shell 的读取协程与等待协程泄漏。
 		for _, c := range execs {
-			if c.Process != nil {
-				_ = c.Process.Kill()
-			}
+			_ = killTree(c)
 		}
 		for _, c := range shells {
-			if c.Process != nil {
-				_ = c.Process.Kill()
-			}
+			_ = killTree(c)
 		}
 		vncStopCurrent()
 		pf.closeAll()
@@ -836,16 +859,17 @@ func main() {
 		*idFlag = host
 	}
 	a := &agent{
-		shells:   map[string]*exec.Cmd{},
-		shellIn:  map[string]io.WriteCloser{},
-		execs:    map[string]*exec.Cmd{},
-		uploads:  map[string]*upload{},
-		jobs:     map[string]*job{},
-		id:       *idFlag,
-		host:     host,
-		stunAddr: deriveSTUNAddr(*stunFlag, ips, urls),
-		readOnly: *readOnlyFlag,
-		noShell:  !allowShell,
+		shells:    map[string]*exec.Cmd{},
+		shellIn:   map[string]io.WriteCloser{},
+		execs:     map[string]*exec.Cmd{},
+		uploads:   map[string]*upload{},
+		jobs:      map[string]*job{},
+		committer: newNodeFileCommitter(),
+		id:        *idFlag,
+		host:      host,
+		stunAddr:  deriveSTUNAddr(*stunFlag, ips, urls),
+		readOnly:  *readOnlyFlag,
+		noShell:   !allowShell,
 	}
 
 	if *ttl > 0 {

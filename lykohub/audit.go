@@ -7,10 +7,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	wa "github.com/carbon-wolf/lykos/common"
 )
 
 // hubAuditEntry is one JSONL record written by lykohub's centralized audit log.
@@ -65,9 +66,18 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	if e.TS == "" {
 		e.TS = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	if e.Summary != "" {
-		e.Summary = redactAuditSummary(e.Summary)
-	}
+	// Every free-form field is a display/audit copy: redact all of them with the
+	// shared rules. Summary keeps its historical trim + 512-byte cap.
+	action := e.Action
+	e.Event = redactAuditField(e.Event)
+	e.Role = redactAuditField(e.Role)
+	e.Actor = redactAuditField(e.Actor)
+	e.ClientIP = redactAuditField(e.ClientIP)
+	e.Agent = redactAuditField(e.Agent)
+	e.Action = redactAuditField(e.Action)
+	e.ReqID = redactAuditField(e.ReqID)
+	e.Summary = redactHubAuditSummaryForAction(action, e.Summary)
+	e.Reason = redactAuditField(e.Reason)
 	b, err := json.Marshal(e)
 	if err != nil {
 		log.Printf("audit log encode error: %v", err)
@@ -100,25 +110,15 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	}
 }
 
-var hubSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(--?(?:pass|password|tok|token|secret|key|auth)\s*[=\s]\s*)([^\s'"]+)`),
-	regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._\-+/=]+)`),
-	regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|password)\s*[=:]\s*)([^\s'",;]+)`),
-	regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b`),
+// redactAuditField applies the shared credential rules and default audit cap.
+func redactAuditField(s string) string {
+	return wa.RedactSecrets(s)
 }
 
+// redactAuditSummary redacts a command/path summary using the shared rules and
+// keeps the summary's historical trim + 512-byte cap.
 func redactAuditSummary(s string) string {
 	s = strings.TrimSpace(s)
-	for _, re := range hubSecretPatterns {
-		if re.NumSubexp() >= 2 {
-			s = re.ReplaceAllString(s, `${1}[REDACTED]`)
-		} else {
-			s = re.ReplaceAllString(s, `[REDACTED]`)
-		}
-	}
-	const maxLen = 512
-	if len(s) > maxLen {
-		s = s[:maxLen] + "...(truncated)"
-	}
-	return s
+	s = wa.RedactSecretPatterns(s)
+	return wa.TruncateForLog(s, 512)
 }

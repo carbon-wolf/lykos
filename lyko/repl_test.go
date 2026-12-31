@@ -9,14 +9,14 @@ import (
 	wa "github.com/carbon-wolf/lykos/common"
 )
 
-func TestParseREPLFlags(t *testing.T) {
-	f := parseREPLFlags("--async --timeout 2s ping -n 20 127.0.0.1", true)
-	if !f.bools["async"] || f.values["timeout"] != "2s" || f.raw != "ping -n 20 127.0.0.1" {
-		t.Fatalf("exec flags=%+v", f)
+func TestParseREPLIntent(t *testing.T) {
+	f, err := parseREPLIntent("exec", "--async --timeout 2s ping -n 20 127.0.0.1")
+	if err != nil || !f.Bools["async"] || f.Values["timeout"] != "2s" || f.Body != "ping -n 20 127.0.0.1" {
+		t.Fatalf("exec intent=%+v err=%v", f, err)
 	}
-	g := parseREPLFlags("-r --resume C:/a/b.txt C:/dst", false)
-	if !g.bools["r"] || !g.bools["resume"] || len(g.args) != 2 || g.args[1] != "C:/dst" {
-		t.Fatalf("file flags=%+v", g)
+	g, err := parseREPLIntent("get", "-r --resume C:/a/b.txt C:/dst")
+	if err != nil || !g.Bools["recursive"] || !g.Bools["resume"] || len(g.Args) != 2 || g.Args[1] != "C:/dst" {
+		t.Fatalf("file intent=%+v err=%v", g, err)
 	}
 }
 

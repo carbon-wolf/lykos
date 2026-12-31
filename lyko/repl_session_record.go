@@ -7,11 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	wa "github.com/carbon-wolf/lykos/common"
 )
 
 const (
@@ -21,7 +22,8 @@ const (
 
 // shellRecordEvent 是本地 Shell 会话录制的一条 JSONL 事件。
 // 录制是与审计独立的会话事件流：input 保存实际发送的 raw shell 命令（发送失败时后接
-// session_end 错误原因），output 保存远端返回；所有 Data/Error 在落盘前经脱敏模式处理。
+// session_end 错误原因），output 保存远端返回；所有 Data/Error/Reason 在落盘前经
+// common 共享脱敏规则处理，输出流额外使用跨分片 PEM 状态机。
 // raw shell 入场后的输入不再经过逐行门禁，录制是事后审计材料而非安全边界。
 type shellRecordEvent struct {
 	Version  int    `json:"version"`
@@ -40,93 +42,21 @@ type shellRecordEvent struct {
 }
 
 type shellRecorder struct {
-	mu      sync.Mutex
-	f       *os.File
-	path    string
-	session string
-	agent   string
-	closed  bool
-	pem     map[string]*pemRedactState
-}
-
-// pemRedactState 跟踪单个输出流跨分片的 PEM 私钥块脱敏状态。
-type pemRedactState struct {
-	inPEM bool
-	carry string // 可能是 PEM 标记前缀的尾部（最多 pemTokenMaxLen 字节）
-}
-
-var (
-	pemPrivateKeyBeginRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----`)
-	pemPrivateKeyEndRe   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----`)
-)
-
-const pemTokenMaxLen = 96
-
-// partialPEMTokenSuffix 返回 s 尾部可能是 "-----BEGIN ..." / "-----END ..." 标记前缀的长度。
-func partialPEMTokenSuffix(s, kind string) int {
-	base := "-----" + kind
-	if idx := strings.LastIndex(s, base+" "); idx >= 0 {
-		tail := s[idx:]
-		if len(tail) <= pemTokenMaxLen && !strings.Contains(tail[len(base)+1:], "-----") {
-			return len(tail)
-		}
-	}
-	maxK := len(base)
-	if maxK > len(s) {
-		maxK = len(s)
-	}
-	for k := maxK; k >= 1; k-- {
-		if strings.HasPrefix(base, s[len(s)-k:]) {
-			return k
-		}
-	}
-	return 0
+	mu       sync.Mutex
+	f        *os.File
+	path     string
+	session  string
+	agent    string
+	closed   bool
+	redactor *wa.SecretStreamRedactor
 }
 
 // redactOutputLocked 对输出流做跨分片 PEM 私钥块脱敏（调用方持有 rec.mu）。
 func (rec *shellRecorder) redactOutputLocked(stream, data string) string {
-	if rec.pem == nil {
-		rec.pem = map[string]*pemRedactState{}
+	if rec.redactor == nil {
+		rec.redactor = wa.NewSecretStreamRedactor()
 	}
-	st := rec.pem[stream]
-	if st == nil {
-		st = &pemRedactState{}
-		rec.pem[stream] = st
-	}
-	s := st.carry + data
-	st.carry = ""
-	var out strings.Builder
-	for len(s) > 0 {
-		if st.inPEM {
-			loc := pemPrivateKeyEndRe.FindStringIndex(s)
-			if loc == nil {
-				if k := partialPEMTokenSuffix(s, "END"); k > 0 {
-					st.carry = s[len(s)-k:]
-				}
-				return out.String()
-			}
-			s = s[loc[1]:]
-			st.inPEM = false
-			continue
-		}
-		loc := pemPrivateKeyBeginRe.FindStringIndex(s)
-		if loc == nil {
-			if k := partialPEMTokenSuffix(s, "BEGIN"); k > 0 {
-				out.WriteString(redactSecretPatterns(s[:len(s)-k]))
-				st.carry = s[len(s)-k:]
-				return out.String()
-			}
-			out.WriteString(redactSecretPatterns(s))
-			return out.String()
-		}
-		if loc[0] > 0 {
-			out.WriteString(redactSecretPatterns(s[:loc[0]]))
-		}
-		out.WriteString("[REDACTED]")
-		s = s[loc[1]:]
-		st.inPEM = true
-	}
-	return out.String()
+	return rec.redactor.Redact(stream, data)
 }
 
 func defaultShellRecordDir() string {
@@ -212,6 +142,7 @@ func (rec *shellRecorder) writeLocked(ev shellRecordEvent) error {
 		ev.Data = redactSecretPatterns(ev.Data)
 	}
 	ev.Error = redactSecretPatterns(ev.Error)
+	ev.Reason = redactSecretPatterns(ev.Reason)
 	return rec.emitLocked(ev)
 }
 
@@ -280,13 +211,13 @@ func (rec *shellRecorder) close(reason, errMsg string) error {
 	}
 	var errs []error
 	if rec.f != nil {
-		for stream, st := range rec.pem {
-			if !st.inPEM && st.carry != "" {
-				data := redactSecretPatterns(st.carry)
-				st.carry = ""
-				// 尾部已不再是流式前缀候选，直接落盘，避免再次进入跨分片状态机。
-				if err := rec.emitLocked(shellRecordEvent{Event: "output", Stream: stream, Data: data}); err != nil {
-					errs = append(errs, err)
+		if rec.redactor != nil {
+			for _, stream := range rec.redactor.Streams() {
+				if data := rec.redactor.Flush(stream); data != "" {
+					// 尾部已不再是流式前缀候选，直接落盘，避免再次进入跨分片状态机。
+					if err := rec.emitLocked(shellRecordEvent{Event: "output", Stream: stream, Data: data}); err != nil {
+						errs = append(errs, err)
+					}
 				}
 			}
 		}

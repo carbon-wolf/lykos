@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -47,37 +48,75 @@ type routeEnt struct {
 }
 
 type ctl struct {
-	conn          *websocket.Conn
-	mu            sync.Mutex
-	msgCh         chan wa.Msg
-	agCh          chan wa.Msg
-	doneCh        chan struct{}
-	doneOnce      sync.Once
-	routeMu       sync.Mutex
-	routes        map[string]*routeEnt
-	agMu          sync.Mutex
-	agents        []wa.AgentInfo
-	cur           string
-	paths         map[string]string
-	files         map[string]*os.File
-	seq           int64
-	tag           string
-	localP2PCands []wa.P2PCand
-	linkPool      *fastPool
-	poolOnce      sync.Once
+	conn        *websocket.Conn
+	mu          sync.Mutex    // 保护 conn 指针与 writeBroken，禁止跨网络写持有
+	writeOnce   sync.Once     // 懒初始化 writeGate（ctl 也可能是测试直接构造的字面量）
+	writeGate   chan struct{} // 连接级单令牌写权（容量 1）；见 operation.go writeTracked
+	writeBroken bool          // 写失败/写超时后连接已损坏：拒绝该代所有新写入（受 mu 保护）
+	// writeAcquireCheck 仅测试注入：取得写权之后、复检预算/上下文/连接之前调用，
+	// 用于确定性地覆盖“取得写权后取消/过期”。生产为 nil。
+	writeAcquireCheck func()
+	budgetClk         budgetClock // 预算时钟；nil 表示系统时钟，测试可注入假时钟
+	msgCh             chan wa.Msg
+	agCh              chan wa.Msg
+	doneCh            chan struct{}
+	doneOnce          sync.Once
+	routeMu           sync.Mutex
+	routes            map[string]*routeEnt
+	requests          map[string]*request // 已迁移请求的活动订阅（受 routeMu 保护）
+	droppedFrames     atomic.Int64        // 被跟踪请求丢弃/拒收的帧计数（迟到/来源或类型不符/满队列）
+	subMaxMsgs        int                 // 测试可覆盖的订阅队列条数上限（0=默认）
+	subMaxBytes       int                 // 测试可覆盖的订阅队列字节上限（0=默认）
+	agMu              sync.Mutex
+	agents            []wa.AgentInfo
+	nodeEpoch         map[string]uint64
+	nodeSequence      uint64
+	targetMu          sync.RWMutex // protects cur/targetEpoch; background approvals use the epoch
+	cur               string
+	targetEpoch       atomic.Uint64 // increments on every real target change (use/ensureAgent/startup)
+	paths             map[string]string
+	files             map[string]*os.File
+	seq               int64
+	tag               string
+	localP2PCands     []wa.P2PCand
+	linkPool          *fastPool
+	poolOnce          sync.Once
 }
 
-func (c *ctl) send(m *wa.Msg) error {
-	b := wa.EncodeMsg(m)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn == nil {
-		return errors.New("connection is not initialized")
+// currentAgent reads the interactive target under targetMu. Background work
+// must not read the mutable c.cur directly: approval validation compares
+// targetEpoch instead, while display/main-goroutine code uses this accessor.
+func (c *ctl) currentAgent() string {
+	if c == nil {
+		return ""
 	}
-	if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
+	c.targetMu.RLock()
+	defer c.targetMu.RUnlock()
+	return c.cur
+}
+
+// setCurrentAgent changes the interactive target under targetMu and advances
+// targetEpoch only when the target actually changes. Switching away and back
+// therefore still invalidates approvals created against the earlier target.
+func (c *ctl) setCurrentAgent(id string) {
+	if c == nil {
+		return
 	}
-	return c.conn.WriteMessage(websocket.BinaryMessage, b)
+	c.targetMu.Lock()
+	if c.cur != id {
+		c.cur = id
+		c.targetEpoch.Add(1)
+	}
+	c.targetMu.Unlock()
+}
+
+// targetEpochValue is the lock-free epoch read used by background approval
+// validation; it never touches c.cur.
+func (c *ctl) targetEpochValue() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.targetEpoch.Load()
 }
 
 func (c *ctl) nextID(prefix string) string {
@@ -167,19 +206,38 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 	})
 	// 写锁被大 fchunk 短暂占用时 Pong/Ping 可能等锁超时：不主动杀连接，交给 75s 读超时判定真断连。
 	conn.SetPingHandler(func(appData string) error {
-		_ = conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
+		if err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second)); err != nil {
+			c.markConnBroken(conn)
+			return err
+		}
 		return nil
 	})
 	go func() {
 		t := time.NewTicker(25 * time.Second)
 		defer t.Stop()
-		for range t.C {
-			_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(8*time.Second))
+		for {
+			select {
+			case <-c.doneCh:
+				// The read loop (or a failed control write) ended this connection
+				// generation: stop the heartbeat goroutine instead of keeping a
+				// half-open TCP connection alive with ping writes (B2 audit L3).
+				return
+			case <-t.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(8*time.Second)); err != nil {
+					c.markConnBroken(conn)
+					return
+				}
+			}
 		}
 	}()
 	go func() {
 		defer func() {
 			c.doneOnce.Do(func() { close(c.doneCh) })
+			// Close the underlying socket when the read loop exits (read error,
+			// 75s read timeout, close frame or broken generation) so no half-open
+			// connection or blocked writer outlives the ctl generation (B2 audit L3).
+			// markConnBroken already closes it; Close is idempotent.
+			_ = conn.Close()
 			close(c.msgCh)
 		}()
 		c.startRouteJanitor()
@@ -187,7 +245,7 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 			_, data, err := conn.ReadMessage()
 			if err != nil {
 				if os.Getenv("AGCTL_DEBUG") != "" {
-					fmt.Fprintf(os.Stderr, "[ctl ws read err] %v\n", err)
+					fmt.Fprintf(os.Stderr, "[ctl ws read err] %s\n", RedactForOutput(err.Error()))
 				}
 				return
 			}
@@ -204,9 +262,7 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 // awaitAgents 请求并等待最新的 agent 列表（静默，不打印任何消息）。
 func (c *ctl) routeMsg(m wa.Msg) {
 	if m.T == "agents" {
-		c.agMu.Lock()
-		c.agents = m.List
-		c.agMu.Unlock()
+		c.setAgents(m.List)
 		select {
 		case c.agCh <- m:
 		default:
@@ -218,6 +274,29 @@ func (c *ctl) routeMsg(m wa.Msg) {
 		return
 	}
 	if m.ID != "" {
+		// 已迁移请求：只投递给发送前登记的同一订阅对象；ID/允许类型/来源由
+		// request.deliver 核对，agents 一类广播永远不会进入请求终态判定。
+		c.routeMu.Lock()
+		var req *request
+		if c.requests != nil {
+			req = c.requests[m.ID]
+		}
+		c.routeMu.Unlock()
+		if req != nil {
+			if !req.deliver(m) {
+				c.noteDroppedFrame()
+			}
+			return
+		}
+		if isTrackedRequestID(m.ID) {
+			// 已迁移请求的迟到/无订阅帧：只计数丢弃，不惰性创建路由、不复活
+			// 订阅、不镜像进 REPL msgCh（请求 ID 永不复用）。
+			c.noteDroppedFrame()
+			return
+		}
+		// Legacy compatibility path for not-yet-migrated sessions (shell/pf/vnc/
+		// watch/p2p and pre-B3 callers): keep the lazy 1024-slot mailbox and the
+		// msgCh mirror so existing session handlers continue to work.
 		c.routeMu.Lock()
 		e := c.routes[m.ID]
 		if e == nil {
@@ -229,7 +308,6 @@ func (c *ctl) routeMsg(m wa.Msg) {
 		noRefs := e.refs == 0
 		c.routeMu.Unlock()
 
-		// 有订阅者：投给专属信箱；同时短暂无订阅窗口（send 后才 subscribe）也已在本信箱缓存
 		if !noRefs {
 			select {
 			case ch <- m:
@@ -240,7 +318,6 @@ func (c *ctl) routeMsg(m wa.Msg) {
 				return
 			}
 		}
-		// 无订阅者（如 REPL 交互 exec/shell）：缓存到信箱供可能到来的 waitMsg 使用，并同步一份给 c.msgCh
 		select {
 		case ch <- m:
 		default:
@@ -317,11 +394,7 @@ func (c *ctl) awaitAgents(timeout time.Duration) []wa.AgentInfo {
 		select {
 		case m := <-c.agCh:
 			if m.T == "agents" {
-				c.agMu.Lock()
-				c.agents = m.List
-				res := m.List
-				c.agMu.Unlock()
-				return res
+				return c.agentSnapshot()
 			}
 		case <-c.doneCh:
 			return c.agentSnapshot()
@@ -333,8 +406,29 @@ func (c *ctl) awaitAgents(timeout time.Duration) []wa.AgentInfo {
 
 func (c *ctl) setAgents(list []wa.AgentInfo) {
 	c.agMu.Lock()
+	// Preserve an epoch only while the same observed session stays online.
+	old := make(map[string]int64, len(c.agents))
+	for _, a := range c.agents {
+		old[a.ID] = a.Since
+	}
+	next := make(map[string]uint64, len(list))
+	for _, a := range list {
+		epoch := c.nodeEpoch[a.ID]
+		if epoch == 0 || old[a.ID] != a.Since {
+			c.nodeSequence++
+			epoch = c.nodeSequence
+		}
+		next[a.ID] = epoch
+	}
+	c.nodeEpoch = next
 	c.agents = list
 	c.agMu.Unlock()
+}
+
+func (c *ctl) observedEpoch(id string) uint64 {
+	c.agMu.Lock()
+	defer c.agMu.Unlock()
+	return c.nodeEpoch[id]
 }
 
 func (c *ctl) agentSnapshot() []wa.AgentInfo {
@@ -397,29 +491,39 @@ func errCode(err error) int {
 	}
 }
 
-// waitMsg 等待某个请求 ID 的指定类型消息，其它消息忽略；返回首个命中的消息。
-func (c *ctl) waitMsg(agentID, id string, types []string, timeout time.Duration) (*wa.Msg, error) {
-	var dl <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
-		defer t.Stop()
-		dl = t.C
+// waitMsgUntil 是兼容旧测试/旧调用形状的等待助手。B3 起生产调用方都改为在
+// 发送前 nextRequestID + openRequest 登记订阅，再使用 request.next/wait；这里
+// 非空 id 会临时登记一个订阅（允许 types + err），等待首个允许类型消息后释放。
+// 零值/过期预算直接返回 errTimeout，不登记也不等待。
+// id=="" 保留旧 msgCh 等待形状（不属于请求订阅路径）。
+func (c *ctl) waitMsgUntil(agentID, id string, types []string, b waitBudget) (*wa.Msg, error) {
+	if !b.valid() || b.expired() {
+		return nil, errTimeout
 	}
-	ch := c.msgCh
 	if id != "" {
-		ch = c.subscribe(id)
-		defer c.unsubscribe(id)
+		sub, err := c.openRequest(id, agentID, types...)
+		if err != nil {
+			return nil, err
+		}
+		defer sub.release()
+		return sub.wait(b)
+	}
+	var dl <-chan time.Time
+	if b.kind == budgetDeadline {
+		timer := b.clock().After(b.remaining())
+		defer timer.Stop()
+		dl = timer.C()
 	}
 	for {
+		if b.expired() {
+			return nil, errTimeout
+		}
 		select {
-		case m, ok := <-ch:
+		case m, ok := <-c.msgCh:
 			if !ok {
 				return nil, errConnClosed
 			}
 			if m.T == "agents" {
-				continue
-			}
-			if id != "" && m.ID != id {
 				continue
 			}
 			if agentID != "" && m.Agent != "" && m.Agent != agentID {
@@ -467,12 +571,139 @@ func marshalWithSchema(v any) ([]byte, error) {
 	return b, nil
 }
 
+// RedactForOutput returns a display-only copy of s with shared credential
+// patterns masked. It is used for stderr errors, gate prompts, and error JSON;
+// callers must never evaluate or send the returned string.
+func RedactForOutput(s string) string {
+	return wa.RedactSecretPatterns(s)
+}
+
+// RedactGateForOutput returns a display-safe copy of a gate decision. The input
+// decision is not modified, so evaluation, confirmation, and audit keep using
+// the original command text.
+func RedactGateForOutput(dec gateDecision) gateDecision {
+	dec.Tier = RedactForOutput(dec.Tier)
+	dec.Rule = RedactForOutput(dec.Rule)
+	dec.Reason = RedactForOutput(dec.Reason)
+	dec.Action = RedactForOutput(dec.Action)
+	dec.Cmd = RedactForOutput(dec.Cmd)
+	return dec
+}
+
+// redactOutputJSON masks credential-bearing display fields in an encoded output
+// object: gate.cmd/gate.reason (preflight and rejection JSON) plus error/errors
+// fields (error JSON, including nested results). It deliberately leaves ordinary
+// success fields such as command, message, stdout and target untouched to keep
+// the lyko.v1 contract stable, and returns b untouched when nothing changes,
+// preserving numeric formatting and field order for ordinary results.
+func redactOutputJSON(b []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return b
+	}
+	redacted, changed := redactOutputJSONValue(root)
+	if !changed {
+		return b
+	}
+	out, err := json.Marshal(redacted)
+	if err != nil {
+		return b
+	}
+	// Keep the lyko.v1 envelope's "schema" field first, matching
+	// marshalWithSchema, even after a map round-trip reorders other keys.
+	if m, ok := redacted.(map[string]any); ok {
+		if schema, ok := m["schema"].(string); ok {
+			delete(m, "schema")
+			rest, rerr := json.Marshal(m)
+			if rerr == nil && len(rest) >= 2 && rest[0] == '{' {
+				qb, _ := json.Marshal(schema)
+				prefix := `{"schema":` + string(qb)
+				if rest[1] == '}' {
+					return []byte(prefix + "}")
+				}
+				res := make([]byte, 0, len(prefix)+1+len(rest)-1)
+				res = append(res, prefix...)
+				res = append(res, ',')
+				res = append(res, rest[1:]...)
+				return res
+			}
+		}
+	}
+	return out
+}
+
+func redactOutputJSONValue(v any) (any, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		changed := false
+		// Preflight/rejection JSON carries gate.cmd and gate.reason; those are
+		// display-only copies inside the gate object.
+		if rawGate, ok := t["gate"]; ok {
+			if gm, ok := rawGate.(map[string]any); ok {
+				for _, k := range []string{"cmd", "reason"} {
+					if s, ok := gm[k].(string); ok {
+						if safe := RedactForOutput(s); safe != s {
+							gm[k] = safe
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		// Error/errors fields are redacted even when nested (e.g. watch result),
+		// but normal success DTOs leave them empty/omitted.
+		for _, key := range []string{"error", "errors"} {
+			raw, ok := t[key]
+			if !ok {
+				continue
+			}
+			switch sv := raw.(type) {
+			case string:
+				if safe := RedactForOutput(sv); safe != sv {
+					t[key] = safe
+					changed = true
+				}
+			case []any:
+				for i, item := range sv {
+					if s, ok := item.(string); ok {
+						if safe := RedactForOutput(s); safe != s {
+							sv[i] = safe
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		for k, val := range t {
+			if nv, ch := redactOutputJSONValue(val); ch {
+				t[k] = nv
+				changed = true
+			}
+		}
+		return t, changed
+	case []any:
+		changed := false
+		for i, item := range t {
+			if nv, ch := redactOutputJSONValue(item); ch {
+				t[i] = nv
+				changed = true
+			}
+		}
+		return t, changed
+	default:
+		return v, false
+	}
+}
+
 func emit(v any) {
 	b, err := marshalWithSchema(v)
 	if err != nil {
 		fmt.Println(`{"schema":"lyko.v1","ok":false,"errorCode":"failed","error":"marshal output failed"}`)
 		return
 	}
+	b = redactOutputJSON(b)
 	fmt.Println(string(b))
 }
 
@@ -504,10 +735,17 @@ func failOut(jsonOut bool, code int, msg, agent string) {
 }
 
 func failOutGate(jsonOut bool, code int, errCode, msg, agent string, gate *gateDecision) {
+	safeMsg := RedactForOutput(msg)
+	safeAgent := RedactForOutput(agent)
+	var safeGate *gateDecision
+	if gate != nil {
+		g := RedactGateForOutput(*gate)
+		safeGate = &g
+	}
 	if jsonOut {
-		emit(errOut{OK: false, Agent: agent, ErrorCode: errCode, Error: msg, Gate: gate})
+		emit(errOut{OK: false, Agent: safeAgent, ErrorCode: errCode, Error: safeMsg, Gate: safeGate})
 	} else {
-		fmt.Fprintln(os.Stderr, "error: "+msg)
+		fmt.Fprintln(os.Stderr, "error: "+safeMsg)
 	}
 	os.Exit(code)
 }

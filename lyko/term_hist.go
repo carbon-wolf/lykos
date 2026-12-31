@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	wa "github.com/carbon-wolf/lykos/common"
 )
 
 // ---------- REPL 历史持久化与 Ctrl-R 反向搜索 ----------
@@ -44,14 +46,72 @@ func (e *lineEditor) LoadHistory(path string) {
 	}
 	for _, ln := range lines[start:] {
 		ln = strings.TrimRight(strings.TrimSpace(ln), "\r")
-		if ln != "" {
+		// 历史存量不自动删除；但敏感行不再进入内存历史，避免 Ctrl-R/上下键
+		// 回放已脱敏记录，或让旧文件里的明文口令继续暴露。
+		if ln != "" && historyLineRecordable(ln) {
 			e.hist = append(e.hist, ln)
 		}
 	}
 	e.histPos = len(e.hist)
 }
 
-func (e *lineEditor) appendHistoryFile(line string) {
+// SetHistoryGuard installs an additional predicate for whether an input line may
+// be recorded in the editor's ordinary in-memory and persistent history.
+func (e *lineEditor) SetHistoryGuard(fn func(line string) bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.historyGuard = fn
+}
+
+// historyLineRecordable reports whether line is safe for the ordinary history.
+// Lines containing anything the shared credential rules would rewrite, a
+// revoke command (case-insensitive, including assignment forms) carrying a
+// hex key/prefix, or any command line containing a complete-key-sized (>=32
+// contiguous hex chars) run are dropped entirely (never stored in redacted
+// form and replayed later). The same predicate is used when loading existing
+// history, so sensitive legacy lines are not admitted to memory or Ctrl-R
+// after a reload either. History-only filtering never touches SHA/exit fields.
+func historyLineRecordable(line string) bool {
+	if strings.TrimSpace(line) == "" {
+		return false
+	}
+	if revokeHistoryLineSensitive(line) {
+		return false
+	}
+	return wa.RedactSecretPatterns(line) == line
+}
+
+// historySuppressedByPromptLocked is a defense-in-depth fallback so raw shell
+// input is skipped even when a caller has not installed a history guard.
+func (e *lineEditor) historySuppressedByPromptLocked() bool {
+	return strings.HasPrefix(e.prompt, "unsafe-sh>")
+}
+
+// recordHistory records a submitted line (non-raw ReadLine path).
+func (e *lineEditor) recordHistory(line string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.recordHistoryLocked(line)
+}
+
+// recordHistoryLocked records a submitted line (caller holds e.mu).
+func (e *lineEditor) recordHistoryLocked(line string) {
+	defer func() { e.histPos = len(e.hist) }()
+	if !historyLineRecordable(line) || e.historySuppressedByPromptLocked() {
+		return
+	}
+	if e.historyGuard != nil && !e.historyGuard(line) {
+		return
+	}
+	if len(e.hist) > 0 && e.hist[len(e.hist)-1] == line {
+		return
+	}
+	e.hist = append(e.hist, line)
+	e.appendHistoryFileLocked(line)
+}
+
+// appendHistoryFileLocked persists one approved line (caller holds e.mu).
+func (e *lineEditor) appendHistoryFileLocked(line string) {
 	if e.histPath == "" || len(line) > 4096 {
 		return
 	}
@@ -61,9 +121,24 @@ func (e *lineEditor) appendHistoryFile(line string) {
 	}
 	defer f.Close()
 	_, _ = f.WriteString(line + "\n")
-	// 简单截断：超过上限时只保留最后 maxHistLines 行
+	// 简单截断：超过上限时只保留最后 maxHistLines 行。重写时保留文件中原有
+	// 的最近 raw 行，避免把只在内存中被过滤的历史存量（如旧版敏感行）自动删掉。
 	if len(e.hist) > maxHistLines {
 		e.hist = append([]string(nil), e.hist[len(e.hist)-maxHistLines:]...)
+		if raw, err := os.ReadFile(e.histPath); err == nil {
+			lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+			if len(lines) > maxHistLines {
+				lines = lines[len(lines)-maxHistLines:]
+			}
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, 0)
+			for _, ln := range lines {
+				if ln != "" {
+					_, _ = f.WriteString(ln + "\n")
+				}
+			}
+			return
+		}
 		_ = f.Truncate(0)
 		_, _ = f.Seek(0, 0)
 		for _, ln := range e.hist {

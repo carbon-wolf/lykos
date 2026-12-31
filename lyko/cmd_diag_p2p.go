@@ -51,7 +51,7 @@ func runP2PDiag(o *options, jsonOut bool) int {
 		case m := <-subCh:
 
 			if m.T == "agents" {
-				c.setAgents(m.List)
+				// routeMsg already applied this notification in receive order.
 				continue
 			}
 			if m.T != "p2p" || m.ID != id {

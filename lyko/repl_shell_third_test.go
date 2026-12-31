@@ -122,7 +122,7 @@ func TestRawShellNormalCloseAudited(t *testing.T) {
 		{"local_quit", "local_quit", func(h *replShellHarness) { h.r.handleLine(":quit") }},
 		{"remote_exit", "remote_exit", func(h *replShellHarness) { h.r.asyncMsg(wa.Msg{T: "shell_exit", ID: "sh-test-1"}) }},
 		{"remote_error", "remote_error", func(h *replShellHarness) { h.r.asyncMsg(wa.Msg{T: "err", ID: "sh-test-1", Msg: "denied"}) }},
-		{"agent_offline", "agent_offline", func(h *replShellHarness) { h.r.asyncMsg(wa.Msg{T: "agents"}) }},
+		{"agent_offline", "agent_offline", func(h *replShellHarness) { h.r.getC().routeMsg(wa.Msg{T: "agents"}); h.r.asyncMsg(wa.Msg{T: "agents"}) }},
 		{"repl_exit", "repl_exit", func(h *replShellHarness) {
 			h.r.finishRawShellReport("repl_exit", "REPL exited")
 		}},

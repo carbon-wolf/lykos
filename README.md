@@ -3,17 +3,17 @@
 [![Go](https://img.shields.io/badge/Go-1.27.5%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![CGO](https://img.shields.io/badge/CGO-free-success.svg)](#快速构建)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20OpenWrt-0078D6)](#组件架构)
+[![Platform](https://img.shields.io/badge/Agent-Windows-0078D6)](#组件架构)
 [![Docs](https://img.shields.io/badge/Docs-Security%20Model-informational)](docs/SECURITY_MODEL.md)
 
-**lykos** 是一个单二进制、终端优先的机群运维工具，面向处于 NAT 之后的 Windows / Linux 机器：提供远程命令执行与交互 Shell、支持断点续传与差量同步的文件传输（P2P UDP 直连 + WSS 中继回退）、SSH 风格端口转发（`-L`/`-R`/`-D`）、按需浏览器屏幕查看，并内置三层安全门禁与脱敏 JSONL 审计日志。
+**lykos** 是一个单二进制、终端优先的机群运维工具，面向处于 NAT 之后的 Windows 节点：提供远程命令执行与交互 Shell、支持断点续传与差量同步的文件传输（P2P UDP 直连 + WSS 中继回退）、SSH 风格端口转发（`-L`/`-R`/`-D`）、按需浏览器屏幕查看，并内置三层安全门禁与脱敏 JSONL 审计日志。
 
 ## 特性一览
 
 | 特性 | 说明 |
 |---|---|
-| 🤖 **AI 友好** | 所有命令支持 `--json` 输出与固定退出码；提供纯只读 MCP 接口，可接入 DeepSeek Harness 等 AI 助手执行安全排障 |
-| 🖥️ **多端支持** | 单个 `lykohub` 统一管理 Windows、Linux 服务器、OpenWrt 软路由与工控机/边缘设备；`lyko` 支持 Windows / Linux / macOS |
+| **脚本集成** | 控制端提供 `--json` 和固定退出码。当前版本不提供 MCP 服务。 |
+| **平台支持** | `lykod` 节点支持 Windows，`lykohub` 支持 Windows / Linux，`lyko` 支持 Windows / Linux / macOS。 |
 | 🪶 **轻量部署** | 纯 Go、零 CGO，单二进制分发；`lykohub` 约 6MB，无数据库、无 Web 后台 |
 | 🌐 **免组网访问** | 不依赖公网 IP 或虚拟网卡；UDP 打洞优先直连，失败自动回退 UDP / WSS 中继 |
 | 📁 **文件传输** | P2P 直连优先，支持断点续传、压缩与差量同步，大文件流式读写不整文件载入内存 |
@@ -40,7 +40,7 @@
 flowchart LR
     lyko["lyko · 控制端 CLI / REPL"]
     hub["lykohub · 控制面 / STUN / UDP 中继"]
-    lykod["lykod · 节点端（Windows / Linux / OpenWrt）"]
+    lykod["lykod · 节点端（Windows）"]
     lyko <-->|"WSS · TLS 1.3"| hub
     lykod <-->|"WSS · TLS 1.3"| hub
     lyko <-.->|"P2P UDP · X25519 / HKDF / AES-GCM"| lykod
@@ -95,10 +95,14 @@ UDP 中继 `JOIN` 需要携带由 hub 经控制面签发的 2 分钟 HMAC 票据
 
 `lykohub` 通过 `-max-agents`（默认 1000）与 `-max-ctrls`（默认 128）限制并发节点/控制端连接（0 表示不限制），超限返回 HTTP 503；`GET /healthz` 返回最小存活状态（含停机中返回 503）；新连接鉴权和密钥列表均读取经校验的 `keysfile` 快照，不复用旧结果；外部轮换仍建议原子替换；收到 `SIGINT`/`SIGTERM` 时优雅停机，拒绝新连接并关闭在途连接。
 
+`-allowfile` 仅按实际 TCP 对端地址判定控制端来源，不信任未经受信入口核实的 `X-Real-IP`/`X-Forwarded-For`；显式传入 `-allowfile` 但文件缺失、不可读、为空或全为非法规则时拒绝启动，未显式配置时的缺省缺失保持兼容。`keysfile` 的增删在同一进程内串行原子提交（同目录唯一临时文件、写后同步/关闭/替换，失败清理并保留原文件）；外部轮换仍需原子替换。`addkey` 拒绝与静态 `-auth` 或文件内 `ctrl`/`ctrl-ro`/`both` 管理凭据重合的节点密钥。
+
 `lyko` 与 `lykod` 默认使用系统根证书校验 `wss://` 服务端，拒绝明文 `ws://`；私有 CA 或自签证书通过 `--ca-cert` 指定（`lyko generate` 会把当前 `--ca-cert` 写入生成的节点配置）；`--insecure` 仅用于显式调试（同时允许明文 ws，且不能与 `--ca-cert` 同时使用）。若前置 nginx / CDN，必须使用 L4 TCP 透传，不要在前置代理上终结 TLS。
 
 UDP 中继控制帧自 0.5.3 起升级：`JOIN` 为 54 字节（22 字节头 + 32 字节短期 HMAC 票据），旧版 22 字节 `JOIN` 会被新 hub 丢弃。
 升级时请先升级 `lykohub`，再升级 `lyko`/`lykod`；混合版本下旧客户端走中继会等待约 3×5 秒超时后回退到 WSS，新客户端连旧 hub 约 5 秒后回退。
+
+N1 的 WSS 上传/同步契约同样要求**先升级 `lykohub`**，再升级节点与控制端：旧 hub 不识别上传流的后续 `fchunk`/`fend`，会导致 WSS 上传失败。新控制端连接旧节点时，续传缺少可信前缀摘要、`get -r --sync --delete` 缺少完整清单证明，均按 fail-closed 拒绝；普通非续传上传/下载仍兼容。旧控制端连接新节点时，续传缺少期望整文件摘要会被拒绝，普通上传可完成后由节点返回真实摘要供旧端比对。混合版本窗口内请勿执行会删除本地文件的同步操作。
 
 `keysfile` 每行格式为 `<hexkey> <role> <label>`，支持的角色：
 
@@ -134,6 +138,8 @@ UDP 中继控制帧自 0.5.3 起升级：`JOIN` 为 54 字节（22 字节头 + 3
 lyko generate --label lab-win-01 -a lab-win-01
 ```
 
+`generate` 为节点独立随机生成 agent key，不复用控制端 `--tok`、环境变量或配置中的 token，也不会把控制端 `--user`/`--pass` 写入节点配置；若节点接入确需独立 HTTP Basic，可显式传 `--node-user`/`--node-pass`（仅写入节点配置）。默认配置文件名由本地 `--label` 清洗后生成，不信任 hub 回传标签中的路径分隔符。注册回执超时/断线或注册后写盘失败会报告可能残留的登记 label/前缀与人工核查撤销步骤，不自动按模糊前缀撤销。
+
 将配置与 `lykod` 部署到目标主机并启动：
 
 ```bash
@@ -168,9 +174,29 @@ lyko gate-check --json "rm -rf /"
 lyko exec --dry-run --json "systemctl restart nginx"
 ```
 
-审计日志默认以自动脱敏的 JSONL 格式写入 `~/.lykos/audit.jsonl`（可用 `--audit-log off` 关闭），服务端通过 `-audit <path>` 集中落盘。
+CLI 的 `--dry-run` 仅支持 `exec`/`run`（`gate-check` 本身即本地预检，可直接使用或显式加 `--dry-run`）；其它子命令和别名传入返回用法错误 `2`，在配置加载、拨号、写文件或创建审计前拒绝。`exec --dry-run` 的 Tier 1 仍返回 `ok=true`、退出 `0` 与 `gate.tier=confirm` 供人工复核，不等同于授权；真实非交互未确认仍返回 `confirm_required`、退出 `5`。已进入 REPL 后，本地 `--dry-run` 由统一命令 intent 校验在分发前拒绝并提示改用独立 CLI（不退出 REPL 进程，不产生业务帧、文件变更、后台任务或成功审计）；REPL 同样拒绝未知/不支持的本地选项与缺值、非法值。`exec` 首个位置参数或 `--` 之后整体原样属于远端命令正文，不按本地选项扫描；raw shell 保持既定独立边界，不叠加逐行门禁。
+
+REPL 与 CLI 共用命令名/选项别名与规范名，但 REPL 本地选项解析有以下可观察变化：非 `exec` 命令的本地选项在首个位置参数之后仍会被识别，直到 `--` 截断为止（例如 `get remote local --resume` 会启用续传，`ls . --recursive` 会递归列出，`--relay/--urelay/--timeout` 等命令表内选项同样生效）；以 `-` 开头的路径或文本必须放在 `--` 之后（如 `get -- -remote-file local`），否则会被当作本地选项拒绝。`--relay` 与 `--urelay` 同时传入会在拨号前以用法错误拒绝；`--relay` 全程只走 WSS 中继，不进入 UDP/STUN、不复用已有 P2P 链路；`--urelay` 跳过直连并仅复用/建立 `udp-relay` 链路，但新链路握手阶段仍会交换候选（可能调用 STUN/Cands），该残留留待 N1.5 R2 校正。限速、`--tar` 等只支持 WSS 的组合会在结果 `mode`、`p2pNote` 或 `pathNote` 中明确实际 WSS 路径，不借此扩大数据可见范围。REPL 的 `get`/`put`（含 `--bg`、`get --sync --delete` 与 `put -r`）在启动前创建批准对象，冻结实际节点、连接实例/代次、动作、源目标、选项与同步删除计划；后台任务使用冻结目标且不读取变化后的当前目标，切换节点（`use`/自动切换）、重连或计划/选项变化会使原批准失效，并阻止任何新的文件派发（含首个 P2P/WSS 派发）、后续只读 `stat`/baseline snapshot 与 P2P→WSS fallback（已进入飞行中的单次尝试可按冻结旧目标结束）。`put -r` 的树级批准在远端枚举/派发前校验，并为每个文件派生共享冻结连接/目标 epoch/节点的子批准；`put -r` 目录上传拒绝以符号链接/重解析点作为本地根或遍历条目、拒绝非普通文件，遍历/元数据错误在派发前整体失败（零业务帧，较旧行为收紧）；`put -r --tar` 的 `tarPut` 当前只做派发前树级校验，流内尚无分块批准钩子，作为后续统一项保留。
+
+执行与任务结果区分请求是否发出、取消是否被确认及远端终态：排队/写权等待/发送/回执共享同一有限截止，耗尽后不再发新请求；未知任务状态不视为终态、也不确认取消。节点 `lykod` 新实现只在进程真正终止后回报终态；但旧版 `3374274` 节点的 `job_kill` 会先写 `killed` 再尝试结束进程。新控制端对 `job_kill` 的首个非 “already …” `killed` 弱回执保守处理为未确认并在剩余预算内轮询，预算耗尽返回退出码 `3` + 结果未知；`job_poll`/`jobLog` 的 `killed` 仍只能按协议终态展示，新旧节点线上无法区分，混跑时可能提前显示 `killed`，需升级节点或人工核对，不能仅据此声称进程树已停止。
+
+`get -r --sync --delete` 必须显式指定非当前目录的本地根，先读取带完整性证明的递归清单、核对每个远端文件长度与摘要并生成跨进程确定的变更计划，再由门禁确认绑定远端根、实际本地根与计划摘要（计划摘要只覆盖版本/根/远端快照/条目，连接代次与目标 epoch 作为独立绑定字段在入口、首次删除屏障与每项删除前复核）。计划保留全部应存在文件（含原本一致的跳过项）。首次删除前会用新取得的完整远端清单复核计划覆盖全集，并逐项核对本地所有应保留文件（跳过项与本次已下载项）的存在、类型、长度与摘要；清单漏项/多项、保留项缺失或变化、绑定失效、无法核对或清单不完整都会整批拒删并要求重新规划；本地计划外新文件不纳入删除且原样保留。下载并校验任一文件失败、路径大小写冲突、符号链接/重解析点、计划后两端内容变化、旧节点缺少清单证明，也都不会删除；只有传输与复查通过后才逐项删除计划内且本地大小/摘要/mtime 未变化的文件。删除任一项失败、文件变化、取消或绑定失效会立即停止后续删除，准确报告 planned/deleted/failed/notDone 与停止项（已不存在项计 notDone 且不调用删除，重跑幂等），不自动重跑；`--tar` 不与删除联用。
+
+审计日志默认以自动脱敏的 JSONL 格式写入 `~/.lykos/audit.jsonl`（可用 `--audit-log off` 关闭），服务端通过 `-audit <path>` 集中落盘。`lyko`、`lykohub`、错误 JSON/stderr 与会话录制共用同一组脱敏规则（覆盖 Basic、URL userinfo、PEM 私钥块、带引号口令及常见 token；流式录制对有界跨 chunk 内容做缓冲脱敏）；审计写盘/短写/关闭失败会输出可观测告警。撤销目标按操作类型生成展示副本：纯 hex 或含长 hex 段的完整/前缀密钥只显示短前缀或在展示中遮盖，实际 `revoke` 请求仍向 hub 发送精确原文以保留匹配语义；`hub` 审计独立执行同样保护，不依赖客户端预处理。raw shell、含长 hex 的撤销命令与普通敏感行不进入持久化历史；加载历史时不改写旧文件，只过滤敏感/raw 项以免重放。既有 1000 行历史上限的轮转在超限时会重写文件并只保留最近 1000 条原始行，窗口内的旧敏感行仍保留在磁盘上但不会进入内存历史或 Ctrl-R 回放。
 
 REPL 原始交互 Shell 默认禁用，只有真实交互 TTY（非管道、非机器输出）才能进入：必须显式执行 `shell --unsafe`（不再额外弹出 `Proceed? [y/N]` 确认，`--yes` 不能替代显式命令）。入场提示会明示“会话内没有逐行门禁、也没有续行/解释器沙箱、除本地 :quit/:clear 等控制命令外，输入按原始空白（含空行）直接发送并强制录制”。`--json` 与非交互调用永远不能触发 `shell_start`/`sin`；TTY 只证明连接到终端，不能区分人类与 PTY 驱动的自动化，硬禁需使用上述开关。会话内的逐行 Tier 1 确认以及续行/解释器正则拦截均已撤销；`raw shell` 不是安全沙箱，需要硬禁时请使用 `lykod -no-shell`、配置文件 `allowShell: false`、`lykohub -disable-shell` 或 `lykod -read-only`。控制端在进入前强制创建本地 JSONL 会话录制（默认 `~/.lykos/sessions`，可用 `--shell-record-dir` / `LYKO_SHELL_RECORD_DIR` / 配置项 `shellRecordDir` 指定），录制内容在落盘前按审计脱敏规则处理；无法确定用户目录且未显式配置、录制不可用则拒绝进入，录制失败立即终止会话并尝试发送 shell_stop；发送失败时也会尽力补发 shell_stop 以停止远端 Shell，发送/停止失败都会记入审计错误。类 Unix 上新建录制目录为 0700、文件为 0600，已有录制目录若对组/其他用户开放则拒绝进入；Windows 上 Go 不设置或校验 DACL，录制继承目标目录 ACL，自定义目录必须由部署者确认仅授权账户可访问。录制事件为 `session_start`/`input`/`output`/`session_end`，包含触发密钥与令牌脱敏规则的输入输出片段，仍应按敏感数据保护。成功进入写 `action=shell_open`/`decision=unsafe_flag` 审计；逐行下发以 `repl-shell` 来源、`gateTier=raw`、`gateRule=unsafe-raw`、`decision=unsafe_send` 记录，并带 `session` 与 `recording`；正常或异常关闭写 `shell_close`，关闭失败写 `shell_close`/`error`；与当前 `shellID` 匹配的 `err` 会关闭会话与录制器，旧会话消息丢弃。
+
+REPL 的流式 `exec` 对标准输出与标准错误各自保留最多 1 MiB（与 CLI 默认上限一致）：超过上限的输出不会继续展示，且 REPL 当前没有 `truncated` 字段或首次截断提示；需要机器可读的 `truncated` 标志或落盘结果时，请使用独立 CLI 的 `--json` 输出或 `joblog`。REPL 与原 CLI 文档中列出的全局连接/输出/审计选项（如 `--config`、`--url`/`--tok`、`--ca-cert`、`--audit-log`、`--json`/`--text`、`--timeout`、`--max`、`--yes` 等）对所有命令保持兼容，命令专属选项仍只在其对应命令生效。`--relay`/`--urelay` 是 `get`/`put`（含 `download`/`upload` 别名）等传输命令专属选项：旧版 CLI 的 `takeFlag` 对任意命令接受它们（仅设置全局传输开关，对非传输命令无效），现在对 `nodes`/`stat`/`exec` 等非传输命令传入会按不支持的选项以用法错误 `2` 拒绝；脚本与自动化请仅对传输命令传入，不要把它们当作全局标志。
+
+## 文件和任务的异常处理
+
+- 单文件下载从预查到最终替换共享截止时间。只有明确的瞬时网络失败允许自动换路。上传结果为 `unknown` 时先核实目标状态，不要直接重试。
+- 节点下线、观察到同名节点重新上线或切换 REPL 目标后，请重新确认原操作。同一秒内发生且控制端未观察到下线的重连，仍可能无法区分。
+- `joblog` 按两个输出流的独立偏移读取，节点每流只保留前 1 MiB。检查 `truncated` 判断输出是否完整。先更新 Hub，再更新控制端和节点。旧控制端不会读取第二页。
+
+## N1.1 底层一致性
+
+N1.1 将影响数据与安全的决定收敛到单一实现：CLI/REPL 共用 `intent.go` 的命令/选项/路径策略校验并冻结批准对象；控制连接所有写者统一经 `operation.go` 的写权令牌与显式预算（持有连接代次/写失败通知），订阅先登记再发送、满队列显式失败、迟到帧不复活；同步/异步命令共用 `exec_state.go` 事件归并与取消/终态规则；WSS/P2P 文件上传只由 `transfer.go` + `put_orchestrator.go` 判断事实、是否唯一换路与提交结论，未知/校验失败/目标冲突/已派发后一律不盲重放；两端普通文件接收统一使用 `common/file_commit.go` 的独占暂存、全量 SHA 与起始/提交前快照校验、按目标串行提交与不先删目标；目录删除只经 `getTreeSyncDelete`，先完成保留集复核再逐项删除、失败即停。由于现有 P2P `file` 信令没有独立回执序号，生产 UDP 连接池的跨操作复用默认禁用（每传新握手/打洞，损失交 N1.5 评估）；`shell`/`pf`/`vnc`/`watch`/`p2p`/`diagnostic` 等尚未迁移的旧交互缓存路径与 CLI 全局 `takeFlag` 兼容解析仍保留。
 
 ## JSON 输出与退出码
 
@@ -181,7 +207,7 @@ REPL 原始交互 Shell 默认禁用，只有真实交互 TTY（非管道、非�
 | `0` | 成功 | — |
 | `1` | 远端或运行时失败 | `failed` |
 | `2` | 参数用法或配置错误 | `usage` |
-| `3` | 超时 | `timeout` |
+| `3` | 超时（取消是否确认见结果字段；未确认时禁止自动重试未知变更） | `timeout` |
 | `4` | 无法连接 `lykohub` 或目标节点不在线 | `offline` |
 | `5` | 安全门禁拒绝或未确认 | `denied` / `confirm_required` |
 

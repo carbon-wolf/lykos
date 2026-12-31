@@ -25,12 +25,12 @@ import (
 // 会话生命周期：最后一个浏览器 WS 断开 → 自动发 vnc stop；也受 --timeout 上限约束。
 
 type vncOpts struct {
-	FPS     int
-	Q       int
-	Scale   float64
+	FPS      int
+	Q        int
+	Scale    float64
 	ViewOnly bool
-	Port    int
-	Timeout time.Duration
+	Port     int
+	Timeout  time.Duration
 }
 
 type vncViewer struct {
@@ -51,8 +51,10 @@ type vncViewer struct {
 }
 
 type wsClient struct {
-	conn *websocket.Conn
-	out  chan []byte
+	conn     *websocket.Conn
+	out      chan []byte
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 var curVncViewer *vncViewer // REPL 当前 vnc 会话（vnc stop 用）
@@ -70,8 +72,19 @@ func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{}
 	params, _ := json.Marshal(map[string]interface{}{
 		"fps": opts.FPS, "q": opts.Q, "scale": opts.Scale,
 	})
-	c.send(&wa.Msg{T: "vnc", Agent: aid, ID: v.sessID, Cmd: "start", Path: string(params)})
-	defer c.send(&wa.Msg{T: "vnc", Agent: aid, ID: v.sessID, Cmd: "stop"})
+	// Long-lived VNC control frames use c.send's explicit finite 10s write budget.
+	// A failed start/stop/refresh/vin is never ignored: the viewer is not opened or
+	// the affected viewer connection is closed with a notice (no silent drop and
+	// no claim that the frame was sent). The local browser WebSocket is independent
+	// of the shared WSS write lock.
+	if err := c.send(&wa.Msg{T: "vnc", Agent: aid, ID: v.sessID, Cmd: "start", Path: string(params)}); err != nil {
+		return fmt.Errorf("发送 vnc start 失败: %v; 未打开查看器", err)
+	}
+	defer func() {
+		if err := c.send(&wa.Msg{T: "vnc", Agent: aid, ID: v.sessID, Cmd: "stop"}); err != nil {
+			logf("[vnc] 发送 vnc stop 失败: %v; agent 侧会话可能保留到超时/断线清理", err)
+		}
+	}()
 	// 等 open
 	for {
 		select {
@@ -120,11 +133,11 @@ opened:
 				atomic.AddInt64(&v.framesIn, 1)
 				atomic.AddInt64(&v.bytesIn, int64(base64Len(m.D)))
 				v.broadcast(frameMessage(m))
-				case "vnc":
-					if m.Cmd == "meta" {
-						meta, _ := json.Marshal(map[string]interface{}{
-							"type": "meta", "w": m.Offset, "h": m.Size, "scale": v.opts.Scale,
-						})
+			case "vnc":
+				if m.Cmd == "meta" {
+					meta, _ := json.Marshal(map[string]interface{}{
+						"type": "meta", "w": m.Offset, "h": m.Size, "scale": v.opts.Scale,
+					})
 					msg := append([]byte{0}, meta...)
 					v.setLastMeta(msg)
 					v.broadcast(msg)
@@ -196,7 +209,7 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 		if err != nil {
 			return
 		}
-		cl := &wsClient{conn: ws, out: make(chan []byte, 512)}
+		cl := &wsClient{conn: ws, out: make(chan []byte, 512), stop: make(chan struct{})}
 		atomic.AddInt32(&v.nclients, 1)
 		defer atomic.AddInt32(&v.nclients, -1)
 		v.clients.Store(cl, true)
@@ -215,14 +228,27 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 			}
 		}
 		// 请求 agent 强制发一帧整帧：浏览器接入晚于会话启动时否则拿不到首帧内容
-		v.c.send(&wa.Msg{T: "vnc", Agent: v.aid, ID: v.sessID, Cmd: "refresh"})
+		if err := v.c.send(&wa.Msg{T: "vnc", Agent: v.aid, ID: v.sessID, Cmd: "refresh"}); err != nil {
+			logf("[vnc] 刷新请求发送失败: %v; 丢弃该查看器连接", err)
+			v.clients.Delete(cl)
+			_ = ws.Close()
+			return
+		}
 		// 写泵
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			for msg := range cl.out {
-				_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
-				if err := ws.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+			for {
+				select {
+				case msg := <-cl.out:
+					_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+					if err := ws.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+						logf("[vnc] 查看器写失败: %v; 关闭该查看器连接", err)
+						v.clients.Delete(cl)
+						_ = ws.Close()
+						return
+					}
+				case <-cl.stop:
 					return
 				}
 			}
@@ -236,10 +262,15 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 			if mt != websocket.TextMessage || v.opts.ViewOnly {
 				continue
 			}
-			v.c.send(&wa.Msg{T: "vin", Agent: v.aid, ID: v.sessID, D: string(data)})
+			if err := v.c.send(&wa.Msg{T: "vin", Agent: v.aid, ID: v.sessID, D: string(data)}); err != nil {
+				logf("[vnc] 输入发送失败: %v; 丢弃该查看器连接", err)
+				break
+			}
 		}
+		v.clients.Delete(cl)
+		cl.stopOnce.Do(func() { close(cl.stop) })
+		_ = ws.Close()
 		<-done
-		close(cl.out)
 		logf("[vnc] 查看器连接断开")
 	})
 	return mux

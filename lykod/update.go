@@ -3,8 +3,6 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,27 +12,59 @@ import (
 	wa "github.com/carbon-wolf/lykos/common"
 )
 
-// doUpdateStage 在临时目录建一个待写文件，fack 里回路径；
+// updateExecutable 返回当前 lykod 可执行文件路径；测试可注入临时目录以隔离暂存文件。
+var updateExecutable = os.Executable
+
+// doUpdateStage 在运行 exe 的同目录创建一个待写暂存文件，fack 里回路径；
 // 随后的 fchunk/fend 复用普通上传通道写入该文件。
-func (a *agent) doUpdateStage(id string) {
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
+//
+// 上传统一通过 registerUpload 登记：重复 ID 显式拒绝且不覆盖已有上传；
+// 校验控制端声明的期望大小/摘要（旧控制端省略时仍核对写入字节数并返回实际摘要）；
+// 失败/断线/闲置沿共用清理路径关闭句柄并删除暂存；只有校验全部通过才保留暂存文件
+// 供 update_apply 原地替换。
+func (a *agent) doUpdateStage(m *wa.Msg) {
+	id := m.ID
+	fail := func(msg string) { a.send(&wa.Msg{T: "err", ID: id, Msg: msg}) }
+	if m.Size < 0 {
+		fail("invalid size")
+		return
+	}
 	// 必须暂存到运行 exe 的同目录（同卷），否则 Windows 的 os.Rename 无法跨盘移动
-	exe, err := os.Executable()
+	exe, err := updateExecutable()
 	if err != nil {
-		a.send(&wa.Msg{T: "err", ID: id, Msg: err.Error()})
+		fail(err.Error())
 		return
 	}
-	tmp := filepath.Join(filepath.Dir(exe), ".u"+hex.EncodeToString(b)+".tmp")
-	f, err := os.Create(tmp)
+	fc := a.fc()
+	// 独占暂存创建与清理经实例 FileCommitOps（CreateTemp/Close/Remove），测试可注入故障。
+	f, err := fc.Ops.CreateTemp(filepath.Dir(exe), ".u*.tmp")
 	if err != nil {
-		a.send(&wa.Msg{T: "err", ID: id, Msg: err.Error()})
+		fail(err.Error())
 		return
 	}
-	a.mu.Lock()
-	a.uploads[id] = &upload{f: f, p: tmp}
-	a.mu.Unlock()
-	a.send(&wa.Msg{T: "fack", ID: id, Path: tmp, OK: true})
+	tmp := f.Name()
+	u := &upload{
+		f: f, p: tmp,
+		expected:   m.SHA256,
+		expectSize: m.Size,
+		expectSet:  m.Size > 0,
+		lastActive: time.Now(),
+	}
+	if !a.registerUpload(id, u) {
+		msg := "upload id already active"
+		if cerr := fc.Ops.Close(f); cerr != nil {
+			msg += "; cleanup: " + cerr.Error()
+		}
+		if rerr := fc.Ops.Remove(tmp); rerr != nil && !os.IsNotExist(rerr) {
+			msg += "; cleanup: " + rerr.Error()
+		}
+		fail(msg)
+		return
+	}
+	startUploadJanitor(a)
+	if !a.send(&wa.Msg{T: "fack", ID: id, Path: tmp, OK: true}) {
+		a.failUpload(id, u, "connection closed before fack")
+	}
 }
 
 // doUpdateApply 原地替换自身：先把正在运行的 exe 改名成 .old（Windows 允许重命名

@@ -46,6 +46,9 @@ type lineEditor struct {
 	pre  []byte
 
 	histPath string
+	// historyGuard, when non-nil, decides whether a non-empty input line may
+	// enter the in-memory and on-disk history (raw shell suppresses it).
+	historyGuard func(line string) bool
 	// Ctrl-R 反向历史搜索状态
 	searching         bool
 	searchQ           []rune
@@ -192,11 +195,7 @@ func (e *lineEditor) ReadLine() (string, error) {
 		if err == io.EOF && line == "" {
 			return "", err
 		}
-		if strings.TrimSpace(line) != "" && (len(e.hist) == 0 || e.hist[len(e.hist)-1] != line) {
-			e.hist = append(e.hist, line)
-			e.appendHistoryFile(line)
-		}
-		e.histPos = len(e.hist)
+		e.recordHistory(line)
 		if err != nil {
 			return line, nil
 		}
@@ -332,11 +331,7 @@ func (e *lineEditor) handleByteLocked(c byte, out *strings.Builder) (string, boo
 		e.buf, e.cur = nil, 0
 		e.active = false
 		out.WriteString("\r\n")
-		if strings.TrimSpace(line) != "" && (len(e.hist) == 0 || e.hist[len(e.hist)-1] != line) {
-			e.hist = append(e.hist, line)
-			e.appendHistoryFile(line)
-		}
-		e.histPos = len(e.hist)
+		e.recordHistoryLocked(line)
 		return line, true, nil
 	case 127, 8: // 退格
 		if e.cur > 0 {

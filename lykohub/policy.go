@@ -2,35 +2,11 @@ package main
 
 import (
 	"net"
-	"net/http"
 	"os"
 	"strings"
 
 	wa "github.com/carbon-wolf/lykos/common"
 )
-
-// realClientIP resolves the client IP from reverse proxy headers or RemoteAddr.
-func realClientIP(r *http.Request) string {
-	clean := func(v string) (string, bool) {
-		if i := strings.IndexByte(v, ','); i >= 0 {
-			v = v[:i]
-		}
-		v = strings.TrimSpace(v)
-		if ip := net.ParseIP(v); ip != nil {
-			return ip.String(), true
-		}
-		return "", false
-	}
-	for _, h := range []string{"X-Real-IP", "X-Forwarded-For"} {
-		if v := r.Header.Get(h); v != "" {
-			if ip, ok := clean(v); ok {
-				return ip
-			}
-		}
-	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	return ip
-}
 
 // ctrlMsgMutating reports whether a controller message is disallowed for ctrl-ro.
 // Fail-closed: anything outside common.ReadOnlyAllowed (including unknown types)
@@ -40,18 +16,48 @@ func ctrlMsgMutating(m *wa.Msg) bool {
 }
 
 func auditSummaryForMsg(m *wa.Msg) string {
+	var summary string
 	switch m.T {
 	case "exec", "exec_async":
-		return m.Cmd
+		summary = m.Cmd
 	case "get", "put", "ls", "stat", "tar", "tarput":
-		return m.Path
+		summary = m.Path
 	case "pf":
-		return m.Cmd + " " + m.Path
-	case "addkey", "revoke":
-		return m.Msg
+		summary = m.Cmd + " " + m.Path
+	case "revoke":
+		// Revoke targets are handled by operation type on the hub itself,
+		// independent of any client-side preprocessing: a hex key/prefix is
+		// reduced to a short prefix, while a non-hex label keeps its business
+		// text after the shared credential rules.
+		return redactHubRevokeTarget(m.Msg)
+	case "addkey":
+		summary = m.Msg
 	default:
-		return m.Cmd
+		summary = m.Cmd
 	}
+	// 在生成摘要时即先脱敏，日志落盘前还会再次按共享规则处理，避免任何出口回显原文。
+	return redactAuditSummary(summary)
+}
+
+// redactHubRevokeTarget builds the hub display/audit copy for one revoke
+// target. The operation-typed rule (pure hex -> short prefix; otherwise shared
+// redaction + mask >=32-char hex runs while keeping label/0x/trailing text)
+// lives once in common/redact.go and is shared with the control client; the
+// hub additionally applies its historical trim/shared-redaction/512 cap and
+// never relies on client preprocessing.
+func redactHubRevokeTarget(target string) string {
+	return redactAuditSummary(wa.RevokeDisplayTarget(target))
+}
+
+// redactHubAuditSummaryForAction is the hub audit logger's own defense in
+// depth: even if a caller passes a raw revoke target in Summary, Action=revoke
+// still applies the shared operation-typed copy later. Non-revoke summaries
+// (including file SHA values) keep their original semantics.
+func redactHubAuditSummaryForAction(action, summary string) string {
+	if strings.EqualFold(strings.TrimSpace(action), "revoke") {
+		return redactAuditSummary(wa.RevokeDisplayTarget(summary))
+	}
+	return redactAuditSummary(summary)
 }
 
 func shouldAuditCtrlMsg(t string) bool {

@@ -8,16 +8,27 @@ import (
 	wa "github.com/carbon-wolf/lykos/common"
 )
 
-// runKeys 实现 `agctl keys` 与 `agctl revoke <label或key前缀>`（只改服务端 keysfile，不影响 -auth 静态控制端 key）。
+// runKeys 实现 `agctl keys`（只读列出注册表；只改服务端 keysfile，不影响 -auth 静态控制端 key）。
 func runKeys(o *options, jsonOut bool, revokeTo string) int {
-	c := mustDial(o, jsonOut)
-	id := c.nextID("k")
 	if revokeTo != "" {
-		c.send(&wa.Msg{T: "revoke", ID: id, Msg: revokeTo})
-	} else {
-		c.send(&wa.Msg{T: "keys", ID: id})
+		code, errText := runRevoke(o, jsonOut, revokeTo)
+		if code != exitOK {
+			failOut(jsonOut, code, errText, "")
+		}
+		return exitOK
 	}
-	m, werr := c.waitMsg("", id, []string{"keys", "err"}, 10*time.Second)
+	c := mustDial(o, jsonOut)
+	id := c.nextRequestID("k")
+	budget := c.deadlineBudget(10 * time.Second)
+	sub, oerr := c.openRequest(id, "", "keys", "err")
+	if oerr != nil {
+		failOut(jsonOut, exitFailed, "request could not be registered: "+oerr.Error(), "")
+	}
+	defer sub.release()
+	if _, serr := c.writeTracked(budget, &wa.Msg{T: "keys", ID: id}); serr != nil {
+		failOut(jsonOut, errCode(serr), serr.Error(), "")
+	}
+	m, werr := sub.next(budget)
 	if werr != nil {
 		failOut(jsonOut, errCode(werr), werr.Error(), "")
 	}
@@ -34,21 +45,62 @@ func runKeys(o *options, jsonOut bool, revokeTo string) int {
 			Keys    []keyInfo `json:"keys"`
 		}{OK: true, Removed: m.Code, Count: len(keys), Keys: keys}
 		emit(out)
-	} else {
-		if revokeTo != "" {
-			printRevokeResult(revokeTo, m.Code)
-		}
-		printKeysTable(keys)
+		return exitOK
 	}
+	printKeysTable(keys)
 	return exitOK
 }
 
+// runRevoke performs one exact revoke request. The original target is sent
+// unchanged; every output/error copy is built through revokeDisplayText /
+// revokeDisplayTarget so full hex keys never reach display or error output.
+// It returns the exit code and an already-safe error text without exiting, so
+// callers can append the failure to the client audit log first.
+func runRevoke(o *options, jsonOut bool, target string) (int, string) {
+	c := mustDial(o, jsonOut)
+	id := c.nextRequestID("k")
+	budget := c.deadlineBudget(10 * time.Second)
+	sub, oerr := c.openRequest(id, "", "keys", "err")
+	if oerr != nil {
+		return exitFailed, revokeDisplayText("request could not be registered: "+oerr.Error(), target)
+	}
+	defer sub.release()
+	if _, serr := c.writeTracked(budget, &wa.Msg{T: "revoke", ID: id, Msg: target}); serr != nil {
+		return exitFailed, revokeDisplayText("send revoke: "+serr.Error(), target)
+	}
+	m, werr := sub.next(budget)
+	if werr != nil {
+		return errCode(werr), revokeDisplayText(werr.Error(), target)
+	}
+	if m.T == "err" {
+		return exitFailed, revokeDisplayText(m.Msg, target)
+	}
+	keys := []keyInfo{}
+	_ = json.Unmarshal([]byte(m.D), &keys)
+	if jsonOut {
+		out := struct {
+			OK      bool      `json:"ok"`
+			Removed int       `json:"removed,omitempty"`
+			Count   int       `json:"count"`
+			Keys    []keyInfo `json:"keys"`
+		}{OK: true, Removed: m.Code, Count: len(keys), Keys: keys}
+		emit(out)
+	} else {
+		printRevokeResult(target, m.Code)
+		printKeysTable(keys)
+	}
+	return exitOK, ""
+}
+
 func printRevokeResult(target string, removed int) {
+	// 仅展示副本按 revoke 操作类型脱敏（hex 目标只显示短前缀+省略，label 走共享脱敏）；
+	// 实际 revoke 请求使用的仍是调用方传入的原始 target。
+	shown := revokeDisplayTarget(target)
 	if removed == 0 {
-		fmt.Printf("revoke: nothing matched %q\n", target)
+		fmt.Printf("revoke: nothing matched %q\n", shown)
 		return
 	}
-	fmt.Printf("revoke: removed %d key(s) matching %q\n", removed, target)
+	fmt.Printf("revoke: removed %d key(s) matching %q\n", removed, shown)
 }
 
 func printKeysTable(keys []keyInfo) {

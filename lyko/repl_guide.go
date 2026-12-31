@@ -13,19 +13,43 @@ import (
 
 func (r *replState) serverRequest(t, idOrLabel string) (*wa.Msg, error) {
 	c := r.getC()
-	id := c.nextID("k")
-	c.send(&wa.Msg{T: t, ID: id, Msg: idOrLabel})
-	return c.waitMsg("", id, []string{t, "keys", "err"}, 10*time.Second)
+	id := c.nextRequestID("k")
+	// Register the subscription before sending: the reply has an owner from the
+	// start, with no lazy 1024-slot mailbox and no msgCh mirror. After release a
+	// late frame for this tracked id is dropped and counted instead of reaching
+	// asyncMsg as a raw hub err.
+	sub, err := c.openRequest(id, "", "keys", "revoke", "err")
+	if err != nil {
+		return nil, err
+	}
+	defer sub.release()
+	// One explicit 10s budget is shared by the send and the reply wait. A send
+	// failure is reported promptly (never waiting for a reply that could not be
+	// requested), except when an already-available reply was injected by the
+	// legacy connection-less test fixture (task-29 L4).
+	budget := c.deadlineBudget(10 * time.Second)
+	if _, serr := c.writeTracked(budget, &wa.Msg{T: t, ID: id, Msg: idOrLabel}); serr != nil {
+		if pre, ok, rerr := sub.tryRecv(); rerr == nil && ok {
+			return pre, nil
+		}
+		return nil, fmt.Errorf("send %s request: %w", t, serr)
+	}
+	return sub.next(budget)
+}
+
+// printReplError prints a prefixed REPL error using a redacted display copy.
+func printReplError(prefix, msg string) {
+	fmt.Fprintln(console, prefix, redactLongHexForDisplay(msg))
 }
 
 func (r *replState) cmdKeys() {
 	m, err := r.serverRequest("keys", "")
 	if err != nil {
-		fmt.Fprintln(console, "keys:", err)
+		printReplError("keys:", err.Error())
 		return
 	}
 	if m.T == "err" {
-		fmt.Fprintln(console, "keys:", m.Msg)
+		printReplError("keys:", m.Msg)
 		return
 	}
 	var keys []keyInfo
@@ -42,19 +66,28 @@ func (r *replState) cmdKeys() {
 	printKeysTable(keys)
 }
 
-func (r *replState) cmdRevoke(target string) {
+type revokeOutcome struct {
+	removed int
+	ok      bool
+	code    int
+	errText string
+}
+
+func (r *replState) cmdRevoke(target string) revokeOutcome {
 	if target == "" {
 		fmt.Fprintln(console, "usage: revoke <label或key前缀>")
-		return
+		return revokeOutcome{code: exitUsage}
 	}
 	m, err := r.serverRequest("revoke", target)
 	if err != nil {
-		fmt.Fprintln(console, "revoke:", err)
-		return
+		safe := revokeDisplayText(err.Error(), target)
+		printReplError("revoke:", safe)
+		return revokeOutcome{code: errCode(err), errText: safe}
 	}
 	if m.T == "err" {
-		fmt.Fprintln(console, "revoke:", m.Msg)
-		return
+		safe := revokeDisplayText(m.Msg, target)
+		printReplError("revoke:", safe)
+		return revokeOutcome{code: exitFailed, errText: safe}
 	}
 	printRevokeResult(target, m.Code)
 	var keys []keyInfo
@@ -69,6 +102,7 @@ func (r *replState) cmdRevoke(target string) {
 	r.keyLabels = labels
 	r.mu.Unlock()
 	printKeysTable(keys)
+	return revokeOutcome{removed: m.Code, ok: true, code: exitOK}
 }
 
 // ---------- 新手友好的引导菜单 ----------
@@ -197,9 +231,9 @@ func (r *replState) runGuide() {
 			if err == nil {
 				switch sub {
 				case "1":
-					r.cmdKeys()
+					r.handleLine("keys")
 				case "2":
-					r.cmdKeys()
+					r.handleLine("keys")
 					label, _ := r.ask("要吊销的标签或 key 前缀", "")
 					if label != "" {
 						r.handleLine("revoke " + label)
@@ -215,7 +249,7 @@ func (r *replState) runGuide() {
 				r.handleLine("stop")
 			}
 		default:
-			fmt.Fprintf(console, "无效选择 %q\n", ans)
+			fmt.Fprintf(console, "无效选择 %q\n", RedactForOutput(ans))
 		}
 		if r.quit {
 			return

@@ -52,6 +52,9 @@ type options struct {
 	watchAny     bool
 	watchExec    string
 	configSet    bool // 用户是否显式传了 generate 相关配置；false 且是终端时走交互向导
+	// generate 写入 lykod 节点配置的独立 Basic 认证；与上面的控制端 user/pass 完全分离
+	nodeUser string
+	nodePass string
 	// config / safety / audit
 	configPath     string
 	stun           string
@@ -80,6 +83,7 @@ func buildXferOpts(o *options, jsonOut bool) xferOpts {
 		SkipExisting: o.skipExisting, Overwrite: o.overwrite,
 		Tar: o.tarMode, Sync: o.syncMode, Checksum: o.checksum, Delete: o.deleteExtra,
 		Parallel: transferParallel,
+		Path:     pathPolicy{RelayOnly: o.relay, URelayOnly: o.urelay},
 	}
 	if jsonOut {
 		x.Progress = false
@@ -89,6 +93,23 @@ func buildXferOpts(o *options, jsonOut bool) xferOpts {
 		x.Progress = true
 	}
 	return x
+}
+
+// validateSyncDeleteCLI rejects unsafe/ambiguous --delete invocations before
+// any dial or filesystem side effect. A deletion plan can only be built for a
+// recursive sync with an explicit local root; --tar and omitted local are not
+// accepted because they cannot bind the approved deletion target.
+func validateSyncDeleteCLI(o *options, rest []string) error {
+	if o == nil || !o.deleteExtra {
+		return nil
+	}
+	if !o.recursive || !o.syncMode || o.tarMode {
+		return fmt.Errorf("usage: get --delete requires -r --sync and an explicit non-current local directory (not --tar)")
+	}
+	if len(rest) < 2 || strings.TrimSpace(rest[1]) == "" {
+		return fmt.Errorf("usage: get --delete requires an explicit local directory: lyko get -r --sync --delete <remote> <local>")
+	}
+	return nil
 }
 
 func newOptions() *options {
@@ -169,7 +190,7 @@ func takeFlag(argv []string, i int, o *options) (int, error) {
 	}
 	switch name {
 	case "-a", "--agent", "--id", "-o", "--out", "-u", "--url", "--ip", "--user", "--pass", "--tok",
-		"--label", "--dir", "--go", "--fast":
+		"--label", "--dir", "--go", "--fast", "--node-user", "--node-pass":
 		o.configSet = true
 	default:
 	}
@@ -344,6 +365,20 @@ func takeFlag(argv []string, i int, o *options) (int, error) {
 		}
 		o.pass = v
 		return n, nil
+	case "--node-user":
+		v, n, err := get()
+		if err != nil {
+			return n, err
+		}
+		o.nodeUser = v
+		return n, nil
+	case "--node-pass":
+		v, n, err := get()
+		if err != nil {
+			return n, err
+		}
+		o.nodePass = v
+		return n, nil
 	case "--tok":
 		v, n, err := get()
 		if err != nil {
@@ -379,11 +414,9 @@ func takeFlag(argv []string, i int, o *options) (int, error) {
 		return 1, nil
 	case "--relay":
 		o.relay = true
-		p2pDisabled = true
 		return 1, nil
 	case "--urelay":
 		o.urelay = true
-		forceURelay = true
 		return 1, nil
 	case "-z", "--compress", "--gzip":
 		o.compress = true
@@ -529,7 +562,7 @@ const usageText = `lyko — terminal-first fleet ops shell
   nodes | list | agents | status   列出在线节点（id/user/host/arch/ver/elevated/integrity/…）
   exec  [-a id] [-y|--yes] [--dry-run] [--timeout 30s] [--max 1048576] [--stdin] [--async] <命令>
                                    执行命令（经过三层确定性安全门禁并写入审计日志）
-  gate-check <命令>                本地预检命令门禁分级（allow / confirm / deny），不连接服务端
+  gate-check [--dry-run] <命令>    本地预检命令门禁分级（allow / confirm / deny），不连接服务端
   jobs  [-a id]                    列出后台 job（含运行中/已结束）
   joblog [-a id] [--follow] [--timeout 60s] <job>
                                    取 job 输出（--follow 等到结束）
@@ -543,6 +576,8 @@ const usageText = `lyko — terminal-first fleet ops shell
   get   [-a id] [-r] [--resume] [--rate KB/s] [--relay|--urelay] [--parallel N]
         [--progress] [-z|--compress] [--segments N] [--skip-existing] [--overwrite]
         [--tar] [--sync] [--checksum] [--delete] [-y|--yes] <远端> [本地]
+                                      --delete 仅支持 -r --sync 且必须显式指定非当前目录本地根；
+                                      先校验完整清单生成计划并门禁确认，下载校验后才删除计划项
   put   [-a id] [-r] [--resume] [--rate KB/s] [--relay|--urelay] [--parallel N]
         [--progress] [-z|--compress] [--skip-existing] [--overwrite]
         [--tar] [--sync] [--checksum] <本地> <远端>
@@ -567,8 +602,9 @@ const usageText = `lyko — terminal-first fleet ops shell
                                    等待指定节点上线
 
 子命令（凭据与维护）:
-  generate   [-o lykod-node.json] [--label 标签] [-a 默认ID]
-                                   在 lykohub 登记独立 key 并生成 lykod 运行时配置文件
+  generate   [-o lykod-node.json] [--label 标签] [-a 默认ID] [--node-user 用户名] [--node-pass 口令]
+                                   在 lykohub 登记独立 agent key 并生成 lykod 运行时配置文件；
+                                   节点配置的 user/pass 只取 --node-user/--node-pass（默认空），不继承控制端 --user/--pass
   keys                             列出服务端凭据注册表（只显示前缀）
   revoke     [-y|--yes] <label或key前缀>
   update     [-a id] [-y|--yes] <本地 lykod.exe>
@@ -579,14 +615,17 @@ const usageText = `lyko — terminal-first fleet ops shell
   -a, --agent <id>     目标节点 ID（省略且仅在线 1 台时自动选中；支持 LYKO_AGENT）
   --config <path>      客户端配置 JSON（默认 ~/.lykos/config.json）
   -u, --url / --ip / --user / --pass / --tok / --stun
-                       连接与 STUN 参数（支持 LYKO_URL/IP/USER/PASS/TOKEN/STUN）
+                       控制端连接与 STUN 参数（支持 LYKO_URL/IP/USER/PASS/TOKEN/STUN）；--user/--pass 仅用于控制端拨号
+  --node-user <user> / --node-pass <pass>
+                       仅 generate 写入 lykod 节点配置的独立 Basic 认证（默认空）；不继承控制端 --user/--pass
   --audit-log <path>   JSONL 审计日志路径（默认 ~/.lykos/audit.jsonl，设为 off 关闭）
   --shell-record-dir <path>
                        不安全 raw shell 的本地会话录制目录（默认 ~/.lykos/sessions；支持 LYKO_SHELL_RECORD_DIR）
   --ca-cert <path>     用指定 PEM 证书/私有 CA 校验 lykohub（默认使用系统根证书；支持 LYKO_CA_CERT）
   --insecure[=bool]    显式跳过服务端证书校验并允许明文 ws://（仅限调试；支持 LYKO_INSECURE=1）
   -y, --yes            自动确认 Tier 1 (confirm) 门禁操作（对 Tier 2 硬拒绝无效）
-  --dry-run            仅做门禁评估并返回决策，不发送执行
+  --dry-run            仅对 exec/run 做本地门禁预检（输出决策，不拨号、不执行）；gate-check 本身即本地预检，可直接使用或加 --dry-run；
+                       其它子命令（含别名、help、交互 REPL）传 --dry-run 返回用法错误 2
   --json / --text      强制 JSON 或人类可读文本（非终端默认 JSON）
   -t, --timeout <d>    超时，默认 120s；支持 30 / 30s / 2m；0 表示不限
   --max <n>            exec/joblog 单流字节上限（默认 1048576）
@@ -604,7 +643,7 @@ func mustDial(o *options, jsonOut bool) *ctl {
 		failOut(jsonOut, exitNoAgent, "dial: "+err.Error(), "")
 		return nil
 	}
-	c.setAgents(c.awaitAgents(3 * time.Second))
+	c.awaitAgents(3 * time.Second)
 	return c
 }
 
@@ -629,7 +668,19 @@ func main() {
 	cmd, rest, perr := parseArgs(os.Args[1:], o)
 	jsonOut := o.json || (!o.text && !isTTY())
 	if perr != nil {
-		failOut(jsonOut, exitUsage, perr.Error(), o.agent)
+		failOut(jsonOut, exitUsage, redactLongHexForDisplay(perr.Error()), o.agent)
+	}
+	// A1: reject unsupported --dry-run combinations before loading config,
+	// creating an audit logger, dialing the hub or touching any local file.
+	if derr := validateDryRun(cmd, o); derr != nil {
+		failOut(jsonOut, exitUsage, redactLongHexForDisplay(derr.Error()), o.agent)
+	}
+	// B1: the CLI validates the same command/option table and path policy as
+	// the REPL before config loading, audit logger creation, help output or any
+	// dial/file side effect. This rejects unsupported per-command flags and
+	// --relay+--urelay before any operation can start.
+	if _, ierr := parseCLIIntent(os.Args[1:]); ierr != nil {
+		failOut(jsonOut, exitUsage, redactLongHexForDisplay(ierr.Error()), o.agent)
 	}
 	if o.help || cmd == "help" {
 		fmt.Print(usageText)
@@ -660,7 +711,8 @@ func main() {
 				Gate gateDecision `json:"gate"`
 			}{OK: ok, Gate: dec})
 		} else {
-			fmt.Printf("tier=%s rule=%s reason=%s\n", dec.Tier, dec.Rule, dec.Reason)
+			shown := RedactGateForOutput(dec)
+			fmt.Printf("tier=%s rule=%s reason=%s\n", shown.Tier, shown.Rule, shown.Reason)
 		}
 		if !ok {
 			os.Exit(exitDenied)
@@ -675,12 +727,12 @@ func main() {
 		}
 		c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "dial:", err)
+			fmt.Fprintln(os.Stderr, "dial:", RedactForOutput(err.Error()))
 			os.Exit(exitNoAgent)
 		}
-		c.setAgents(c.awaitAgents(3 * time.Second))
+		c.awaitAgents(3 * time.Second)
 		if o.agent != "" {
-			c.cur = o.agent
+			c.setCurrentAgent(o.agent)
 		}
 		runREPL(c, o)
 		return
@@ -718,7 +770,8 @@ func main() {
 					Gate   gateDecision `json:"gate"`
 				}{OK: ok, DryRun: true, Gate: dec})
 			} else {
-				fmt.Printf("[dry-run] tier=%s rule=%s reason=%s\n", dec.Tier, dec.Rule, dec.Reason)
+				shown := RedactGateForOutput(dec)
+				fmt.Printf("[dry-run] tier=%s rule=%s reason=%s\n", shown.Tier, shown.Rule, shown.Reason)
 			}
 			if !ok {
 				os.Exit(exitDenied)
@@ -742,7 +795,7 @@ func main() {
 			} else if code == exitOK {
 				fmt.Printf("job %s started (state %s)\n", res.Job, res.State)
 			} else {
-				fmt.Fprintln(os.Stderr, "error: "+res.Error)
+				fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 			}
 			os.Exit(code)
 		}
@@ -759,13 +812,13 @@ func main() {
 				fmt.Print(res.Stdout)
 			}
 			if res.Stderr != "" {
-				fmt.Fprint(os.Stderr, res.Stderr)
+				fmt.Fprint(os.Stderr, RedactForOutput(res.Stderr))
 			}
 			if res.Exit != nil && *res.Exit != 0 {
 				fmt.Fprintf(os.Stderr, "\n[exit %d]\n", *res.Exit)
 			}
 			if res.Error != "" {
-				fmt.Fprintln(os.Stderr, "error: "+res.Error)
+				fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 			}
 		}
 		os.Exit(code)
@@ -787,7 +840,7 @@ func main() {
 				}
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -809,10 +862,10 @@ func main() {
 				fmt.Print(res.Stdout)
 			}
 			if res.Stderr != "" {
-				fmt.Fprint(os.Stderr, res.Stderr)
+				fmt.Fprint(os.Stderr, RedactForOutput(res.Stderr))
 			}
 			if res.Error != "" {
-				fmt.Fprintln(os.Stderr, "error: "+res.Error)
+				fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 			} else {
 				fmt.Fprintf(os.Stderr, "\n[job %s %s exit=%d]\n", res.Job, res.State, exitVal(res.Exit))
 			}
@@ -831,7 +884,7 @@ func main() {
 		} else if code == exitOK {
 			fmt.Printf("job %s: %s\n", res.Job, res.State)
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -854,7 +907,7 @@ func main() {
 				fmt.Printf("%s %12d %s %s\n", kind, e.Size, ts, e.Name)
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -877,7 +930,7 @@ func main() {
 				fmt.Println("sha256:", res.SHA256)
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -886,8 +939,9 @@ func main() {
 			failOut(jsonOut, exitUsage, "usage: lyko get [-a id] [-r] [--resume] [--rate KB/s] <remote> [local]", o.agent)
 		}
 		if o.deleteExtra {
-			dec := evaluateAction("sync-delete", rest[0])
-			enforceGateCLI(dec, o.agent, o, jsonOut, activeAudit)
+			if verr := validateSyncDeleteCLI(o, rest); verr != nil {
+				failOut(jsonOut, exitUsage, verr.Error(), o.agent)
+			}
 		}
 		c := mustDial(o, jsonOut)
 		aid := pickAgent(c, o, jsonOut)
@@ -901,6 +955,48 @@ func main() {
 		}
 		xopts := buildXferOpts(o, jsonOut)
 		if o.recursive {
+			if o.deleteExtra {
+				plan, perr := c.planSyncDelete(aid, rest[0], local, timeout, xopts)
+				if perr != nil {
+					failOut(jsonOut, exitFailed, "sync-delete plan: "+perr.Error(), aid)
+				}
+				// The gate is enforced only after the remote manifest and local
+				// tree have been validated and bound to a deterministic plan.
+				dec := syncDeletePlanDecision(plan)
+				xopts.DeletePlan = plan
+				// Freeze plan identity, agent, connection, roots and options
+				// before the approval prompt; execution revalidates the object
+				// and the plan still separately checks digest+agent+roots.
+				ap, aerr := newApproval(c, nil, aid, "sync-delete", rest[0], local, xopts)
+				if aerr != nil {
+					failOut(jsonOut, exitDenied, "sync-delete approval: "+aerr.Error(), aid)
+				}
+				enforceGateCLI(dec, aid, o, jsonOut, activeAudit)
+				if verr := ap.validateFor("sync-delete", rest[0], local, xopts); verr != nil {
+					failOut(jsonOut, exitDenied, "sync-delete approval invalid: "+verr.Error(), aid)
+				}
+				res, code := c.getTreeSyncDelete(aid, rest[0], local, o.rate*1024, timeout, xopts)
+				if jsonOut {
+					emit(res)
+				} else if code == exitOK {
+					fmt.Printf("[saved] %d files, %d bytes -> %s (local %s)", res.Files, res.Bytes, res.Remote, res.Local)
+					if res.Skipped > 0 {
+						fmt.Printf(" (skipped %d)", res.Skipped)
+					}
+					if res.Deleted > 0 {
+						fmt.Printf(" (deleted %d)", res.Deleted)
+					}
+					fmt.Println()
+				} else {
+					for _, e := range res.Errors {
+						fmt.Fprintln(os.Stderr, "error:", RedactForOutput(e))
+					}
+					if res.Error != "" {
+						fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
+					}
+				}
+				os.Exit(code)
+			}
 			if local == "" {
 				local = "."
 			}
@@ -916,12 +1012,15 @@ func main() {
 					fmt.Printf(" (deleted %d)", res.Deleted)
 				}
 				fmt.Println()
+				if res.PathNote != "" {
+					fmt.Fprintln(os.Stderr, "[path] "+RedactForOutput(res.PathNote))
+				}
 			} else {
 				for _, e := range res.Errors {
-					fmt.Fprintln(os.Stderr, "error:", e)
+					fmt.Fprintln(os.Stderr, "error:", RedactForOutput(e))
 				}
 				if res.Error != "" {
-					fmt.Fprintln(os.Stderr, "error: "+res.Error)
+					fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 				}
 			}
 			os.Exit(code)
@@ -944,8 +1043,11 @@ func main() {
 			default:
 				fmt.Printf("[saved] %s (%d bytes)\n", res.Local, res.Size)
 			}
+			if strings.Contains(res.P2PNote, "--urelay skipped") {
+				fmt.Fprintln(os.Stderr, "[path] "+RedactForOutput(res.P2PNote))
+			}
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -970,12 +1072,15 @@ func main() {
 					fmt.Printf(" (skipped %d)", res.Skipped)
 				}
 				fmt.Println()
+				if res.PathNote != "" {
+					fmt.Fprintln(os.Stderr, "[path] "+RedactForOutput(res.PathNote))
+				}
 			} else {
 				for _, e := range res.Errors {
-					fmt.Fprintln(os.Stderr, "error:", e)
+					fmt.Fprintln(os.Stderr, "error:", RedactForOutput(e))
 				}
 				if res.Error != "" {
-					fmt.Fprintln(os.Stderr, "error: "+res.Error)
+					fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 				}
 			}
 			os.Exit(code)
@@ -992,8 +1097,11 @@ func main() {
 			default:
 				fmt.Printf("[uploaded] %d bytes -> %s\n", res.Size, res.Remote)
 			}
+			if strings.Contains(res.P2PNote, "--urelay skipped") {
+				fmt.Fprintln(os.Stderr, "[path] "+RedactForOutput(res.P2PNote))
+			}
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1006,7 +1114,7 @@ func main() {
 		} else if code == exitOK {
 			fmt.Println(string(res.Sysinfo))
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1019,7 +1127,7 @@ func main() {
 		} else if code == exitOK {
 			fmt.Printf("[screenshot] %s (%d bytes)\n", res.Path, res.Size)
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1113,7 +1221,7 @@ func main() {
 				fmt.Println("ok")
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1126,7 +1234,7 @@ func main() {
 		} else if code == exitOK {
 			fmt.Printf("%s rtt %dms\n", res.Agent, res.RttMs)
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1145,7 +1253,7 @@ func main() {
 		} else if code == exitOK {
 			fmt.Printf("[agent] %s\n", res.Message)
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1177,13 +1285,19 @@ func main() {
 			failOut(jsonOut, exitUsage, "usage: lyko revoke [-y|--yes] <label或key前缀>", o.agent)
 		}
 		target := strings.Join(rest, " ")
-		dec := evaluateAction("revoke", target)
+		// The gate/audit/display copy is built for the revoke operation type;
+		// the exact original target is still what runRevoke sends to the hub.
+		shown := revokeDisplayTarget(target)
+		dec := evaluateAction("revoke", shown)
 		decision := enforceGateCLI(dec, "", o, jsonOut, activeAudit)
-		code := runKeys(o, jsonOut, target)
+		code, errText := runRevoke(o, jsonOut, target)
 		activeAudit.Log(clientAuditEntry{
-			Source: "cli", Action: "revoke", Target: target, GateTier: dec.Tier, GateRule: dec.Rule,
-			Decision: decision, OK: code == exitOK, ExitCode: code,
+			Source: "cli", Action: "revoke", Target: shown, GateTier: dec.Tier, GateRule: dec.Rule,
+			Decision: decision, OK: code == exitOK, ExitCode: code, Error: errText,
 		})
+		if code != exitOK {
+			failOut(jsonOut, code, errText, "")
+		}
 		os.Exit(code)
 
 	case "update":
@@ -1204,7 +1318,7 @@ func main() {
 		} else if code == exitOK {
 			fmt.Printf("[updated] %s now on ver=%s (since=%d)\n", res.Agent, res.Ver, res.Since)
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
@@ -1223,11 +1337,11 @@ func main() {
 		} else if code == exitOK {
 			fmt.Printf("[stop] %s is offline\n", aid)
 		} else {
-			fmt.Fprintln(os.Stderr, "error: "+res.Error)
+			fmt.Fprintln(os.Stderr, "error: "+RedactForOutput(res.Error))
 		}
 		os.Exit(code)
 
 	default:
-		failOut(jsonOut, exitUsage, fmt.Sprintf("unknown command %q (try: lyko help)", cmd), o.agent)
+		failOut(jsonOut, exitUsage, fmt.Sprintf("unknown command %q (try: lyko help)", redactLongHexForDisplay(cmd)), o.agent)
 	}
 }

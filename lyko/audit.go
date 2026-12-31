@@ -2,13 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	wa "github.com/carbon-wolf/lykos/common"
 )
 
 // clientAuditEntry is one JSONL record written by lyko for every gated or mutating operation.
@@ -35,6 +38,9 @@ type clientAuditLogger struct {
 	mu    sync.Mutex
 	path  string
 	actor string
+	// warn receives audit write/encode failures. nil means os.Stderr, so a
+	// failure to persist an audit record is always observable, never silent.
+	warn io.Writer
 }
 
 var activeAudit *clientAuditLogger
@@ -71,6 +77,19 @@ func newClientAuditLogger(path string) *clientAuditLogger {
 	return &clientAuditLogger{path: path, actor: currentActor()}
 }
 
+// warnf reports an audit persistence problem on stderr (or the configured test
+// writer). It must never include the entry body, which may contain secrets.
+func (l *clientAuditLogger) warnf(format string, args ...any) {
+	w := l.warn
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, "lyko: warning: audit log: "+format+"\n", args...)
+}
+
+// Log writes one redacted JSONL record. Every string field except TS is passed
+// through the shared credential patterns, and any write/encode failure is
+// reported on stderr rather than silently ignored.
 func (l *clientAuditLogger) Log(e clientAuditEntry) {
 	if l == nil {
 		return
@@ -81,17 +100,20 @@ func (l *clientAuditLogger) Log(e clientAuditEntry) {
 	if e.Actor == "" {
 		e.Actor = l.actor
 	}
-	if e.Target != "" {
-		e.Target = redactSecrets(e.Target)
-	}
-	if e.Error != "" {
-		e.Error = redactSecrets(e.Error)
-	}
-	if e.Recording != "" {
-		e.Recording = redactSecrets(e.Recording)
-	}
+	e.Source = redactSecrets(e.Source)
+	e.Actor = redactSecrets(e.Actor)
+	e.Agent = redactSecrets(e.Agent)
+	e.Action = redactSecrets(e.Action)
+	e.Target = redactSecrets(e.Target)
+	e.Session = redactSecrets(e.Session)
+	e.Recording = redactSecrets(e.Recording)
+	e.GateTier = redactSecrets(e.GateTier)
+	e.GateRule = redactSecrets(e.GateRule)
+	e.Decision = redactSecrets(e.Decision)
+	e.Error = redactSecrets(e.Error)
 	b, err := json.Marshal(e)
 	if err != nil {
+		l.warnf("encode failed: %v", err)
 		return
 	}
 	b = append(b, '\n')
@@ -99,53 +121,36 @@ func (l *clientAuditLogger) Log(e clientAuditEntry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if dir := filepath.Dir(l.path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o700)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			l.warnf("directory error: %v", err)
+			return
+		}
 	}
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
+		l.warnf("open error: %v", err)
 		return
 	}
-	defer f.Close()
-	_, _ = f.Write(b)
+	n, werr := f.Write(b)
+	if werr == nil && n != len(b) {
+		werr = io.ErrShortWrite
+	}
+	cerr := f.Close()
+	if werr != nil {
+		l.warnf("write error: %v", werr)
+	}
+	if cerr != nil {
+		l.warnf("close error: %v", cerr)
+	}
 }
 
-type secretRedactRule struct {
-	re   *regexp.Regexp
-	repl string
-}
-
-var secretRedactRules = []secretRedactRule{
-	// PEM 私钥块（可跨行）；先替换完整块，再兜底未闭合的 BEGIN 块。
-	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----`), `[REDACTED]`},
-	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*`), `[REDACTED]`},
-	// URL 内嵌 userinfo（user:pass@host / token@host）。
-	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@]+@`), `${1}[REDACTED]@`},
-	// Authorization: Basic <base64>。
-	{regexp.MustCompile(`(?i)(authorization\s*:\s*basic\s+)([A-Za-z0-9+/=]+)`), `${1}[REDACTED]`},
-	// mysql/mariadb 的 -p<password> 与 sshpass -p <password>。
-	{regexp.MustCompile(`(?i)(\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^\r\n]*?\s-p\s*['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)(\bsshpass\b[^\r\n]*?\s-p\s*['"]?)([^\s'"]+)`), `${1}[REDACTED]`},
-	// 通用口令/令牌/密钥键值与命令行开关。
-	{regexp.MustCompile(`(?i)(--?(?:pass|password|tok|token|secret|key|auth)\s*[=\s]\s*)([^\s'"]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._\-+/=]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*)([^\s'",;]+)`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b`), `[REDACTED]`},
-}
-
+// redactSecrets applies the shared credential rules and the audit length cap.
 func redactSecrets(s string) string {
-	s = redactSecretPatterns(s)
-	const maxLen = 1024
-	if len(s) > maxLen {
-		s = s[:maxLen] + "...(truncated)"
-	}
-	return s
+	return wa.RedactSecrets(s)
 }
 
-// redactSecretPatterns applies secret redaction without the audit length cap.
-// Session recordings use this so terminal input/output is redacted without truncating chunks.
+// redactSecretPatterns applies shared credential redaction without the audit
+// length cap. Session recordings use this so terminal streams are not truncated.
 func redactSecretPatterns(s string) string {
-	for _, rule := range secretRedactRules {
-		s = rule.re.ReplaceAllString(s, rule.repl)
-	}
-	return s
+	return wa.RedactSecretPatterns(s)
 }

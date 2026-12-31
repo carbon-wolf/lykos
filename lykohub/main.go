@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -25,52 +24,6 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
 	ReadBufferSize:  1 << 16,
 	WriteBufferSize: 1 << 16,
-}
-
-// ---------- 控制端来源白名单 ----------
-
-type cidrList []*net.IPNet
-
-func loadAllow(path string) cidrList {
-	var out cidrList
-	if path == "" {
-		return out
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return out
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if _, n, err := net.ParseCIDR(line); err == nil {
-			out = append(out, n)
-			continue
-		}
-		if ip := net.ParseIP(line); ip != nil {
-			bits := 32
-			if ip.To4() == nil {
-				bits = 128
-			}
-			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
-		}
-	}
-	return out
-}
-
-func (l cidrList) contains(ip string) bool {
-	p := net.ParseIP(ip)
-	if p == nil {
-		return false
-	}
-	for _, n := range l {
-		if n.Contains(p) {
-			return true
-		}
-	}
-	return false
 }
 
 // ---------- 路由 ----------
@@ -181,18 +134,20 @@ var (
 // agentChild，控制端侧看到 hub 令牌 token=internalID）；hub 在回包时恢复 clientID。
 // 内部 ID 永不复用，因此路由释放后旧操作迟到的回包不会命中复用同名 clientID 的新路由。
 type routeEntry struct {
-	key        routeKey
-	internalID string
-	clientID   string
-	agentID    string
-	peer       *peer
-	kind       routeKind
-	pfListen   bool
-	parent     string // kindChild：父路由 internalID
-	agentChild string // kindChild：节点侧子连接 ID
-	seq        uint64
-	created    time.Time
-	expires    time.Time
+	key         routeKey
+	internalID  string
+	clientID    string
+	agentID     string
+	peer        *peer
+	kind        routeKind
+	stream      streamClass // kindStream 的方向/成帧子类型
+	uploadEnded bool        // 上传流已转发控制端 fend，仍在等待节点终态
+	pfListen    bool
+	parent      string // kindChild：父路由 internalID
+	agentChild  string // kindChild：节点侧子连接 ID
+	seq         uint64
+	created     time.Time
+	expires     time.Time
 }
 
 // wireID 返回转发给节点时应使用的消息 ID。
@@ -232,7 +187,7 @@ type hub struct {
 	children           map[string]map[string]struct{}
 	routeCount         map[*peer]int
 	auth               *tokenChecker
-	allow              cidrList
+	access             accessPolicy
 	audit              *hubAuditLogger
 	now                func() time.Time // 可注入时钟，便于单测 TTL
 	routeSeq           uint64
@@ -405,6 +360,8 @@ func continuationKind(m *wa.Msg) (routeKind, bool) {
 		}
 	case "kill":
 		return kindStream, true
+	case "fchunk", "fend":
+		return kindStream, true
 	}
 	return 0, false
 }
@@ -561,6 +518,8 @@ type routeClaim struct {
 	created      bool
 	reused       bool
 	prevKind     routeKind
+	prevStream   streamClass
+	prevEnded    bool
 	prevPfListen bool
 	prevExpires  time.Time
 	dropOldVNC   bool
@@ -603,19 +562,35 @@ func (h *hub) claimLocked(p *peer, m *wa.Msg, clientID string) (*routeClaim, err
 			}
 			c := &routeClaim{
 				entry: e, reused: true,
-				prevKind: e.kind, prevPfListen: e.pfListen, prevExpires: e.expires,
+				prevKind: e.kind, prevStream: e.stream, prevEnded: e.uploadEnded,
+				prevPfListen: e.pfListen, prevExpires: e.expires,
 			}
 			if needKind {
 				if e.kind != expectedKind {
 					return nil, errNoSession
 				}
+				if expectedKind == kindStream && isUploadFollowup(m.T) {
+					// F1：上传后续帧只能命中仍在等待节点终态的同一上传流，且尚未结束。
+					if e.stream != streamUpload || e.uploadEnded {
+						return nil, errNoSession
+					}
+					if m.T == "fend" {
+						e.uploadEnded = true
+					}
+				}
 			} else {
-				// 非后续消息复用既有 clientID：仅允许同类操作，或请求路由升级为流式路由
+				// 非后续消息复用既有 clientID：仅允许同类操作，或请求路由升级为流式路由。
+				// kindStream 还必须方向/成帧子类型一致，禁止 get 与 put 等反向混用。
 				if e.kind != kind && !(stream && e.kind == kindReq) {
 					return nil, errRouteConflict
 				}
 				if stream && e.kind == kindReq {
 					e.kind = kind
+					e.stream = ctrlStreamClass(m.T)
+				} else if stream && e.kind == kindStream {
+					if e.stream != ctrlStreamClass(m.T) || (e.stream == streamUpload && e.uploadEnded) {
+						return nil, errRouteConflict
+					}
 				}
 			}
 			if m.T == "pf" && m.Cmd == "rlisten" && e.kind == kindPF {
@@ -640,6 +615,9 @@ func (h *hub) claimLocked(p *peer, m *wa.Msg, clientID string) (*routeClaim, err
 		return nil, errRouteLimit
 	}
 	e := h.addRouteLocked(p, m.Agent, clientID, kind, m.T == "pf" && m.Cmd == "rlisten")
+	if kind == kindStream {
+		e.stream = ctrlStreamClass(m.T)
+	}
 	c := &routeClaim{entry: e, created: true}
 	if m.T == "vnc" && m.Cmd == "start" {
 		c.dropOldVNC = true
@@ -784,10 +762,13 @@ func (h *hub) finishAgentMsg(e *routeEntry, m *wa.Msg) {
 	switch m.T {
 	case "shell_exit":
 		remove = e.kind == kindShell
-	case "exit", "fend":
-		remove = e.kind == kindStream
+	case "exit":
+		// 上传/下载流等待的是 fend/err 终态，不能被 exit 提前释放。
+		remove = e.kind == kindStream && e.stream == streamExec
+	case "fend":
+		remove = e.kind == kindStream && (e.stream == streamUpload || e.stream == streamDownload)
 	case "msg":
-		remove = m.Msg == "ok" && (e.kind == kindStream || e.kind == kindReq)
+		remove = m.Msg == "ok" && (e.kind == kindReq || (e.kind == kindStream && e.stream == streamExec))
 	case "ls", "stat", "jobs", "job", "job_data", "sysinfo", "clip", "pong":
 		remove = e.kind == kindReq
 	case "p2p":
@@ -871,6 +852,8 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 				h.removeRouteLocked(entryKey)
 			} else if c.reused {
 				e.kind = c.prevKind
+				e.stream = c.prevStream
+				e.uploadEnded = c.prevEnded
 				e.pfListen = c.prevPfListen
 				e.expires = c.prevExpires
 			}
@@ -1150,26 +1133,20 @@ func keepalive(c *websocket.Conn) func() {
 }
 
 func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
-	clientIP := r.Header.Get("X-Real-IP")
-	if clientIP == "" {
-		clientIP, _, _ = net.SplitHostPort(r.RemoteAddr)
-	}
+	// 来源只按实际 TCP 对端判定；X-Real-IP/X-Forwarded-For 未经受信代理核实，
+	// 不参与白名单判定、审计或日志（见 access.go）。
+	clientIP, ipErr := peerClientIP(r.RemoteAddr)
 	reqRole := r.Header.Get("X-CT-Role")
 	if reqRole != "ctrl" {
 		reqRole = "agent"
 	}
 	// 控制端角色才套来源白名单；agent 来自任意内网/公网都可能，不限制。
-	if reqRole == "ctrl" && len(h.allow) > 0 && !h.allow.contains(clientIP) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		log.Printf("reject ctrl from %s (not in allowlist)", clientIP)
-		h.audit.Log(hubAuditEntry{Event: "auth_reject", Role: reqRole, ClientIP: clientIP, Reason: "not in allowlist"})
+	if reqRole == "ctrl" && !h.allowCtrlSource(w, reqRole, clientIP, ipErr) {
 		return
 	}
 	keyEnt, ok := h.auth.verifyEntry(r.Header.Get("X-CT-Token"), reqRole, time.Now())
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		log.Printf("reject %s from %s: bad token or role", reqRole, clientIP)
-		h.audit.Log(hubAuditEntry{Event: "auth_reject", Role: reqRole, ClientIP: clientIP, Reason: "bad token or role"})
+		h.rejectAuth(w, http.StatusUnauthorized, reqRole, clientIP, "unauthorized", "bad token or role")
 		return
 	}
 	if !h.acquireConn(w, reqRole, clientIP) {
@@ -1186,7 +1163,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.untrackConn(c)
-	c.SetReadLimit(2 << 20) // 单帧上限 2MB，防止认证后的超大消息打爆内存
+	c.SetReadLimit(wa.MaxWSMessage) // 单帧上限 2MB，防止认证后的超大消息打爆内存
 	p := newPeer(c)
 	p.keyLabel = keyEnt.label
 	p.readOnly = keyEnt.role == "ctrl-ro"
@@ -1357,7 +1334,7 @@ func main() {
 	authHex := flag.String("auth", "", "comma separated hex HMAC key(s) for ctrl role (empty disables static key)")
 	keysFile := flag.String("keysfile", "/etc/lykohub/keys", "per-target key registry: '<hexkey> <role> <label>' per line")
 	stunAddr := flag.String("stun", "", "STUN/UDP relay listen addr, e.g. 0.0.0.0:3478 (empty disables)")
-	allowFile := flag.String("allowfile", "/etc/lykohub/ctrl-allow", "CIDR list limiting ctrl role; missing/empty = allow all")
+	allowFile := flag.String("allowfile", "/etc/lykohub/ctrl-allow", "CIDR list limiting ctrl role by actual TCP peer (unset default missing = allow all; explicitly set file must be readable with valid rules)")
 	auditLog := flag.String("audit", os.Getenv("LYKOHUB_AUDIT_LOG"), "JSONL audit log path (empty or 'off' disables)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate PEM file (minimum TLS 1.3)")
 	tlsKey := flag.String("tls-key", "", "TLS private key PEM file")
@@ -1373,6 +1350,12 @@ func main() {
 	if *maxAgentsFlag < 0 || *maxCtrlsFlag < 0 {
 		log.Fatal("max-agents and max-ctrls must be >= 0")
 	}
+	allowExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "allowfile" {
+			allowExplicit = true
+		}
+	})
 
 	relaySecret, rserr := loadRelaySecret(*relaySecretFlag)
 	if rserr != nil {
@@ -1407,17 +1390,27 @@ func main() {
 		tc.static = append(tc.static, e)
 	}
 	h.auth = tc
+	var accessErr error
+	h.access, accessErr = resolveAccessPolicy(*allowFile, allowExplicit)
+	if accessErr != nil {
+		log.Fatalf("ctrl-allowfile: %v", accessErr)
+	}
+	if h.access.warning != "" {
+		log.Printf("WARNING: ctrl-allowfile: %s", h.access.warning)
+	}
+	if h.access.invalidLines > 0 {
+		log.Printf("WARNING: ctrl-allowfile %s: ignored %d invalid line(s)", h.access.path, h.access.invalidLines)
+	}
 	stopRelay := func() {}
 	if *stunAddr != "" {
 		stopRelay = startSTUN(*stunAddr, relaySecret)
 	}
 	log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.readFileEntriesFresh()), *keysFile)
-	h.allow = loadAllow(*allowFile)
 	if *tlsSelfSign && (*tlsCert != "" || *tlsKey != "") {
 		log.Fatal("-tls-selfsign cannot be combined with -tls-cert/-tls-key")
 	}
 	listening := func() {
-		log.Printf("lykohub listening on %s (token=%v, ctrl-allow=%d entries, audit=%v)", *addr, h.auth != nil, len(h.allow), h.audit != nil)
+		log.Printf("lykohub listening on %s (token=%v, ctrl-allow=%d entries, ctrl-allow-enabled=%v, audit=%v)", *addr, h.auth != nil, len(h.access.entries), h.access.configured, h.audit != nil)
 	}
 
 	mux := http.NewServeMux()

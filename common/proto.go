@@ -4,6 +4,11 @@ package common
 // 线上编码见 codec.go（紧凑二进制，字段用序号标识）。
 // 控制端需要输出 JSON 时用自己的 DTO（见 agctl 的 jout.go）。
 
+// JobStreamLimit is the retained prefix per stream. A job_data page carries
+// at most one prefix in total before base64. Resume indicates another page.
+const JobStreamLimit = 1 << 20
+const MaxWSMessage = 2 << 20
+
 type Msg struct {
 	T          string
 	Agent      string

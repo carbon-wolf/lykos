@@ -1,11 +1,16 @@
 package main
 
 import (
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -318,152 +323,312 @@ func (a *agent) joinRelaySession(id string, s *p2pSess, req relayReq) bool {
 	return true
 }
 
+// p2pRecvFunc 接收一个数据流并写入 w（base 为起始绝对偏移），返回声明的流字节数。
+// 生产环境为 s.p.RecvStreamTo；测试注入用于模拟短写/传输错误/传输途中目标被修改。
+type p2pRecvFunc func(w io.WriterAt, base int64) (int64, error)
+
 // runP2POp 返回 keepLink：true 表示通道仍健康可继续复用（例如对端文件不存在不影响通道），
 // false 表示底层 UDP 流已坏（超时/解密失败），应关闭通道由控制端重建。
 func (a *agent) runP2POp(id string, req p2pReq, s *p2pSess) bool {
 	switch req.op {
 	case "get":
-		st, err := os.Stat(req.path)
-		if err != nil || st.IsDir() {
-			a.p2pFailSess(id, s, "read-file")
-			return true
-		}
-		full := st.Size()
-		start := req.offset
-		if start < 0 || start > full {
-			a.p2pFailSess(id, s, "bad-offset")
-			return true
-		}
-		length := req.size
-		if length <= 0 {
-			length = full - start
-		} else if start+length > full {
-			a.p2pFailSess(id, s, "bad-size")
-			return true
-		}
-		sendPath, sendStart, sendLen := req.path, start, length
-		if req.gzip {
-			if start != 0 || length != full {
-				a.p2pFailSess(id, s, "bad-gzip-range")
-				return true
-			}
-			tmp := filepath.Join(os.TempDir(), fmt.Sprintf("wa-tx-%d-%d.gz", os.Getpid(), time.Now().UnixNano()))
-			if gerr := gzipFileTo(req.path, tmp); gerr != nil {
-				a.p2pFailSess(id, s, "gzip-fail")
-				return true
-			}
-			defer os.Remove(tmp)
-			sendPath, sendStart = tmp, 0
-			if ti, serr := os.Stat(tmp); serr == nil {
-				sendLen = ti.Size()
-			} else {
-				a.p2pFailSess(id, s, "gzip-fail")
-				return true
-			}
-		}
-		f, oerr := os.Open(sendPath)
-		if oerr != nil {
-			a.p2pFailSess(id, s, "read-file")
-			return true
-		}
-		serr := s.p.SendFileRange(f, sendStart, sendLen, nil)
-		_ = f.Close()
-		if serr != nil {
-			a.p2pFailMsgSess(id, s, "tx:"+serr.Error())
-			return false
-		}
-		doneSHA := ""
-		if start+length == full {
-			// 整个文件（或续传到文件尾）：回全文件 sha256 供接收端整体校验
-			doneSHA, _ = fileSHA256(req.path)
-		}
-		a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "done", SHA256: doneSHA, Size: length})
-		return true
+		return a.p2pGet(id, req, s, func(f *os.File, start, length int64) error {
+			return s.p.SendFileRange(f, start, length, nil)
+		})
 	case "put":
-		part := req.path + ".part"
-		if err := os.MkdirAll(filepath.Dir(req.path), 0o755); err != nil {
-			a.p2pFailSess(id, s, "mkdir-fail")
-			return true
-		}
-		if req.gzip {
-			if req.offset != 0 {
-				a.p2pFailSess(id, s, "bad-gzip-resume")
-				return true
-			}
-			tmp := req.path + ".gz.part"
-			gf, oerr := os.OpenFile(tmp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-			if oerr != nil {
-				a.p2pFailSess(id, s, "write-file")
-				return true
-			}
-			if _, rerr := s.p.RecvStreamTo(gf, 0, nil); rerr != nil {
-				_ = gf.Close()
-				_ = os.Remove(tmp)
-				a.p2pFailMsgSess(id, s, "rx:"+rerr.Error())
-				return false
-			}
-			_ = gf.Close()
-			if gerr := gunzipFileTo(tmp, part); gerr != nil {
-				_ = os.Remove(tmp)
-				_ = os.Remove(part)
-				a.p2pFailSess(id, s, "gunzip-fail")
-				return true
-			}
-			_ = os.Remove(tmp)
-		} else {
-			if req.offset > 0 {
-				ost, oerr := os.Stat(req.path)
-				if oerr != nil || ost.Size() != req.offset {
-					a.p2pFailSess(id, s, "resume-mismatch")
-					return true
-				}
-				if cerr := copyFileTo(req.path, part, 0o644); cerr != nil {
-					a.p2pFailSess(id, s, "copy-prefix-fail")
-					return true
-				}
-			}
-			f, oerr := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o644)
-			if oerr != nil {
-				a.p2pFailSess(id, s, "write-file")
-				return true
-			}
-			if req.offset == 0 {
-				_ = f.Truncate(0)
-			}
-			if _, rerr := s.p.RecvStreamTo(f, req.offset, nil); rerr != nil {
-				_ = f.Close()
-				_ = os.Remove(part)
-				a.p2pFailMsgSess(id, s, "rx:"+rerr.Error())
-				return false
-			}
-			_ = f.Close()
-		}
-		sha, herr := fileSHA256(part)
-		if herr != nil {
-			_ = os.Remove(part)
-			a.p2pFailSess(id, s, "hash-fail")
-			return true
-		}
-		if req.sha != "" && sha != req.sha {
-			_ = os.Remove(part)
-			a.p2pFailSess(id, s, "sha-mismatch")
-			return true
-		}
-		pst, serr := os.Stat(part)
-		if serr != nil {
-			_ = os.Remove(part)
-			a.p2pFailSess(id, s, "write-file")
-			return true
-		}
-		if rerr := os.Rename(part, req.path); rerr != nil {
-			_ = os.Remove(part)
-			a.p2pFailSess(id, s, "rename-fail")
-			return true
-		}
-		a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "done", SHA256: sha, Size: pst.Size()})
-		return true
+		return a.p2pPut(id, req, s, func(w io.WriterAt, base int64) (int64, error) {
+			return s.p.RecvStreamTo(w, base, nil)
+		})
 	default:
 		a.p2pFailSess(id, s, "bad-op")
 		return true
 	}
+}
+
+// p2pGet 把一个文件/区间经已建立的 UDP 通道发给控制端；读取/哈希/关闭错误绝不伪造 done。
+func (a *agent) p2pGet(id string, req p2pReq, s *p2pSess, sendRange func(f *os.File, start, length int64) error) bool {
+	st, err := os.Stat(req.path)
+	if err != nil || st.IsDir() {
+		a.p2pFailSess(id, s, "read-file")
+		return true
+	}
+	full := st.Size()
+	start := req.offset
+	if start < 0 || start > full {
+		a.p2pFailSess(id, s, "bad-offset")
+		return true
+	}
+	length := req.size
+	if length <= 0 {
+		length = full - start
+	} else if start+length > full {
+		a.p2pFailSess(id, s, "bad-size")
+		return true
+	}
+	sendPath, sendStart, sendLen := req.path, start, length
+	if req.gzip {
+		if start != 0 || length != full {
+			a.p2pFailSess(id, s, "bad-gzip-range")
+			return true
+		}
+		tf, cerr := os.CreateTemp(os.TempDir(), "lykos-tx-*.gz")
+		if cerr != nil {
+			a.p2pFailSess(id, s, "gzip-fail")
+			return true
+		}
+		tmp := tf.Name()
+		if cerr := tf.Close(); cerr != nil {
+			_ = os.Remove(tmp)
+			a.p2pFailSess(id, s, "gzip-fail")
+			return true
+		}
+		defer os.Remove(tmp)
+		if gerr := gzipFileTo(req.path, tmp); gerr != nil {
+			a.p2pFailSess(id, s, "gzip-fail")
+			return true
+		}
+		ti, serr := os.Stat(tmp)
+		if serr != nil {
+			a.p2pFailSess(id, s, "gzip-fail")
+			return true
+		}
+		sendPath, sendStart, sendLen = tmp, 0, ti.Size()
+	}
+	f, oerr := os.Open(sendPath)
+	if oerr != nil {
+		a.p2pFailSess(id, s, "read-file")
+		return true
+	}
+	serr := sendRange(f, sendStart, sendLen)
+	cerr := f.Close()
+	if serr != nil {
+		a.p2pFailMsgSess(id, s, "tx:"+serr.Error())
+		return false
+	}
+	if cerr != nil {
+		a.p2pFailSess(id, s, "read-file")
+		return true
+	}
+	doneSHA := ""
+	if start+length == full {
+		// 整个文件（或续传到文件尾）：回全文件 sha256 供接收端整体校验。
+		sha, herr := fileSHA256(req.path)
+		if herr != nil {
+			a.p2pFailSess(id, s, "hash-fail")
+			return true
+		}
+		doneSHA = sha
+	}
+	if !a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "done", SHA256: doneSHA, Size: length}) {
+		return false
+	}
+	return true
+}
+
+// p2pCommitFailureCode 把共享 FileCommit 的失败结果映射为 P2P 协议错误码（控制端按精确
+// 错误码区分冲突/可安全回退的明确失败）。清理诊断由 FileCommit 结果保留并写日志，
+// 不改变线上错误码，避免控制端把冲突误判为可由 WSS 回退的失败。
+func p2pCommitFailureCode(res wa.CommitResult) string {
+	if res.Outcome == wa.CommitUnknown {
+		return wa.CommitUnknownCode
+	}
+	if res.Outcome == wa.CommitConflict || errors.Is(res.Err, wa.ErrCommitConflict) {
+		return "target-changed"
+	}
+	msg := ""
+	if res.Err != nil {
+		msg = res.Err.Error()
+	}
+	switch {
+	case strings.Contains(msg, "size mismatch on disk"):
+		return "size-mismatch"
+	case strings.Contains(msg, "sha256 mismatch on disk"):
+		return "sha-mismatch"
+	case strings.Contains(msg, "rename local file"):
+		return "rename-fail"
+	case strings.Contains(msg, "sync local temp"), strings.Contains(msg, "close local temp"):
+		return "write-file"
+	case strings.Contains(msg, "verify local temp"), strings.Contains(msg, "no sha256 evidence"):
+		return "hash-fail"
+	default:
+		return "write-file"
+	}
+}
+
+// gunzipStageInto 把已接收完成的 gzip 暂存流解压写入共享 FileCommit 的目标暂存 stage；
+// 全部读取/CRC/关闭/写入错误都返回给调用方，由调用方 Abort 两个 stage（只清本次暂存）。
+func gunzipStageInto(gzPath string, stage *wa.CommitStage, fc *wa.FileCommitter) error {
+	in, err := fc.Ops.Open(gzPath)
+	if err != nil {
+		return err
+	}
+	zr, err := gzip.NewReader(in)
+	if err != nil {
+		_ = fc.Ops.Close(in)
+		return err
+	}
+	buf := make([]byte, 64*1024)
+	var copyErr error
+	for {
+		n, rerr := zr.Read(buf)
+		if n > 0 {
+			if werr := stage.WriteAll(buf[:n]); werr != nil {
+				copyErr = werr
+				break
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			copyErr = rerr
+			break
+		}
+	}
+	zerr := zr.Close()
+	ierr := fc.Ops.Close(in)
+	if copyErr != nil {
+		return copyErr
+	}
+	if zerr != nil {
+		return zerr
+	}
+	if ierr != nil {
+		return ierr
+	}
+	return nil
+}
+
+// p2pPut 经 UDP 通道接收上传：数据只写入同目录唯一 .part/.gz.part 暂存，校验整文件摘要后，
+// 复查操作开始时的目标快照（存在/大小/mtime/摘要）；若目标在传输期间被他人改动，
+// 拒绝覆盖并保留新版本。只有校验+快照全部通过才原子 rename 覆盖，随后发送 done。
+// 任何失败都清理临时文件并保留旧目标。
+func (a *agent) p2pPut(id string, req p2pReq, s *p2pSess, recv p2pRecvFunc) bool {
+	failSess := func(code string) bool {
+		a.p2pFailSess(id, s, code)
+		return true
+	}
+	failMsg := func(code, detail string) bool {
+		a.p2pFailMsgSess(id, s, code+":"+detail)
+		return true
+	}
+	fc := a.fc()
+	if req.path == "" {
+		return failSess("write-file")
+	}
+	if req.gzip && req.offset != 0 {
+		return failSess("bad-gzip-resume")
+	}
+	if req.sha == "" {
+		return failSess("missing-sha")
+	}
+	if err := fc.Ops.MkdirAll(filepath.Dir(req.path), 0o755); err != nil {
+		return failSess("mkdir-fail")
+	}
+	// 目标初始快照由共享 FileCommit 实例捕获（不存在与读取失败分开，含全量摘要）。
+	baseline := fc.Snapshot(req.path, true)
+	if !baseline.Known {
+		return failSess("snapshot-fail")
+	}
+	if baseline.Exists && (baseline.IsDir || baseline.IsSymlink || tarIsLinkOrReparse(baseline.Mode) || !baseline.IsRegular) {
+		if baseline.IsDir {
+			return failSess("target-is-dir")
+		}
+		return failSess("write-file")
+	}
+	if baseline.Exists && !baseline.HasSHA {
+		return failSess("snapshot-fail")
+	}
+	if req.offset > 0 && (!baseline.Exists || baseline.Size != req.offset) {
+		return failSess("resume-mismatch")
+	}
+	if req.gzip {
+		// gzip 压缩流先写入共享契约的独占 scratch 暂存，再解压写入目标暂存；两者均由
+		// FileCommit Abort 按身份清理，绝不使用可预测的固定后缀或删除他人的同名文件。
+		scratch, serr := fc.NewScratch(filepath.Dir(req.path), ".lykod-p2p-*.gz.part")
+		if serr != nil {
+			return failSess("write-file")
+		}
+		gzF := scratch.File()
+		if gzF == nil {
+			_ = scratch.Abort()
+			return failSess("write-file")
+		}
+		_, rerr := recv(gzF, 0)
+		if rerr != nil {
+			if aerr := scratch.Abort(); aerr != nil {
+				log.Printf("lykod: p2p put %s gzip scratch cleanup: %v", id, aerr)
+			}
+			failMsg("rx", rerr.Error())
+			return false
+		}
+		if serr := scratch.Sync(); serr != nil {
+			_ = scratch.Abort()
+			return failSess("write-file")
+		}
+		if cerr := scratch.Close(); cerr != nil {
+			_ = scratch.Abort()
+			return failSess("write-file")
+		}
+		stage, perr := fc.NewStageWithBaseline(req.path, baseline)
+		if perr != nil {
+			_ = scratch.Abort()
+			return failSess("write-file")
+		}
+		if gerr := gunzipStageInto(scratch.Path(), stage, fc); gerr != nil {
+			_ = stage.Abort()
+			_ = scratch.Abort()
+			return failSess("gunzip-fail")
+		}
+		if aerr := scratch.Abort(); aerr != nil {
+			_ = stage.Abort()
+			return failSess("write-file")
+		}
+		res := stage.Commit(wa.CommitExpectation{WantSize: -1, WantSHA: req.sha})
+		if !res.OK() {
+			if res.CleanupErr != nil {
+				log.Printf("lykod: p2p put %s commit cleanup: %v", id, res.CleanupErr)
+			}
+			return failSess(p2pCommitFailureCode(res))
+		}
+		if !a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "done", SHA256: res.SHA256, Size: res.Size}) {
+			return false
+		}
+		return true
+	}
+	stage, perr := fc.NewStageWithBaseline(req.path, baseline)
+	if perr != nil {
+		return failSess("write-file")
+	}
+	pf := stage.File()
+	if pf == nil {
+		_ = stage.Abort()
+		return failSess("write-file")
+	}
+	if req.offset > 0 {
+		if n, cerr := copyPrefixTo(req.path, pf, req.offset, nil); cerr != nil || n != req.offset {
+			_ = stage.Abort()
+			return failSess("copy-prefix-fail")
+		}
+	}
+	recvN, rerr := recv(pf, req.offset)
+	if rerr != nil {
+		if aerr := stage.Abort(); aerr != nil {
+			log.Printf("lykod: p2p put %s staged cleanup: %v", id, aerr)
+		}
+		failMsg("rx", rerr.Error())
+		return false
+	}
+	// 提交唯一入口=FileCommit.Commit：期望实际长度=前缀+接收字节、整文件全量 SHA、目标基线。
+	res := stage.Commit(wa.CommitExpectation{WantSize: req.offset + recvN, WantSHA: req.sha})
+	if !res.OK() {
+		if res.CleanupErr != nil {
+			log.Printf("lykod: p2p put %s commit cleanup: %v", id, res.CleanupErr)
+		}
+		return failSess(p2pCommitFailureCode(res))
+	}
+	if !a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "done", SHA256: res.SHA256, Size: res.Size}) {
+		return false
+	}
+	return true
 }

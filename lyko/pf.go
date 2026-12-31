@@ -23,6 +23,14 @@ import (
 
 const pfCtlWindow = 512 * 1024
 
+// pfTeardownWait bounds the best-effort pfend rst notification after a tunnel
+// control-frame send fails. Long-lived PF control frames use c.send's explicit
+// finite 10s write budget; any control-frame failure ends the tunnel explicitly
+// (both pumps stop, local socket closes) instead of silently dropping data/acks
+// and advancing offsets. Local tunnel sockets are not part of the shared WSS
+// write lock.
+const pfTeardownWait = 2 * time.Second
+
 type pfSpec struct {
 	Mode      string // "L" | "R" | "D"
 	LocalPort int    // L/D: 本地监听端口
@@ -64,20 +72,27 @@ func parsePfSpec(mode, spec string) (pfSpec, error) {
 }
 
 type pfSess struct {
-	c       *ctl
-	agentID string
-	specs   []pfSpec
-	stop    chan struct{}
+	c        *ctl
+	agentID  string
+	specs    []pfSpec
+	stop     chan struct{}
 	stopOnce sync.Once
 
-	mu       sync.Mutex
+	mu        sync.Mutex
 	listeners []net.Listener
-	lids     map[string]string // listenID -> 本地目标（R 模式）
-	statusFn func(msg string)
+	lids      map[string]string // listenID -> 本地目标（R 模式）
+	statusFn  func(msg string)
+	logf      func(string, ...interface{})
 }
 
 func newPfSess(c *ctl, aid string, specs []pfSpec) *pfSess {
 	return &pfSess{c: c, agentID: aid, specs: specs, stop: make(chan struct{}), lids: map[string]string{}}
+}
+
+func (s *pfSess) logError(format string, args ...interface{}) {
+	if s != nil && s.logf != nil {
+		s.logf(format, args...)
+	}
 }
 
 func (s *pfSess) close() {
@@ -95,6 +110,7 @@ func (s *pfSess) close() {
 
 // run 启动全部转发，阻塞直到 stop 或全部 listener 退出。
 func (s *pfSess) run(logf func(string, ...interface{})) error {
+	s.logf = logf
 	var wg sync.WaitGroup
 	errs := make(chan error, len(s.specs))
 	for _, sp := range s.specs {
@@ -146,10 +162,15 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 		case "R":
 			id := s.c.nextID("rfl")
 			ch := s.c.subscribe(id)
+			if err := s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rlisten", Path: sp.BindAddr}); err != nil {
+				s.c.unsubscribe(id)
+				s.logError("[pf -R] rlisten not sent: %v; reverse listen not started", err)
+				errs <- fmt.Errorf("-R %s: send rlisten: %v", sp.BindAddr, err)
+				continue
+			}
 			s.mu.Lock()
 			s.lids[id] = sp.Target
 			s.mu.Unlock()
-			s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rlisten", Path: sp.BindAddr})
 			logf("[pf -R] agent:%s -> %s (agent %s)", sp.BindAddr, sp.Target, s.agentID)
 			wg.Add(1)
 			go func(id, target string, ch chan wa.Msg) {
@@ -173,7 +194,9 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 							go func(child, target string) {
 								conn, err := net.DialTimeout("tcp", target, 8*time.Second)
 								if err != nil {
-									s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: child, Cmd: "rst"})
+									if perr := s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: child, Cmd: "rst"}); perr != nil {
+										s.logError("[pf -R] child %s dial failed and pfend rst not sent: %v", shortID(child), perr)
+									}
 									return
 								}
 								s.pumpConn(child, conn)
@@ -187,11 +210,17 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 	// stop 时通知 agent 清理全部反向监听
 	defer func() {
 		s.mu.Lock()
+		lids := make([]string, 0, len(s.lids))
 		for id := range s.lids {
-			s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rstop"})
+			lids = append(lids, id)
 		}
 		s.lids = map[string]string{}
 		s.mu.Unlock()
+		for _, id := range lids {
+			if _, err := s.c.writeTracked(s.c.deadlineBudget(pfTeardownWait), &wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rstop"}); err != nil {
+				s.logError("[pf -R] rstop not sent for %s: %v", shortID(id), err)
+			}
+		}
 	}()
 	select {
 	case <-s.stop:
@@ -207,7 +236,11 @@ func (s *pfSess) forwardDial(local net.Conn, target string) {
 	id := s.c.nextID("pfc")
 	ch := s.c.subscribe(id)
 	defer s.c.unsubscribe(id)
-	s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "dial", Path: target})
+	if err := s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "dial", Path: target}); err != nil {
+		s.logError("[pf] dial request not sent for %s: %v; closing local connection", shortID(id), err)
+		_ = local.Close()
+		return
+	}
 	// 等 open
 	for {
 		select {
@@ -220,6 +253,9 @@ func (s *pfSess) forwardDial(local net.Conn, target string) {
 				goto opened
 			}
 		case <-time.After(15 * time.Second):
+			_ = local.Close()
+			return
+		case <-s.c.doneCh:
 			_ = local.Close()
 			return
 		case <-s.stop:
@@ -298,11 +334,29 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 	done := make(chan struct{})
 	var closeOnce sync.Once
 	half := func() { closeOnce.Do(func() { close(done); _ = conn.Close() }) }
+	var teardownOnce sync.Once
+	// teardown stops both pumps immediately and performs one bounded best-effort
+	// pfend rst notification. A control-frame send failure is never ignored: the
+	// tunnel ends explicitly rather than silently dropping bytes/acks and
+	// advancing offsets.
+	teardown := func(where string, cause error) {
+		half()
+		teardownOnce.Do(func() {
+			s.logError("[pf] %s: %v; closing tunnel", where, cause)
+			tb := s.c.deadlineBudget(pfTeardownWait)
+			if _, serr := s.c.writeTracked(tb, &wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "rst"}); serr != nil {
+				s.logError("[pf] best-effort pfend rst for %s not sent: %v", shortID(id), serr)
+			}
+		})
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
 
 	// down: agent pfdata → 本地 TCP；pf ack → 解除上行窗口
 	var acked int64 // 上行累计确认（atomic）
 	ackCh := make(chan struct{}, 1)
 	go func() {
+		defer wg.Done()
 		defer half()
 		var total int64
 		for {
@@ -316,15 +370,19 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 				case "pfdata":
 					raw, err := base64.StdEncoding.DecodeString(m.D)
 					if err != nil {
+						teardown("pfdata decode failed", err)
 						return
 					}
 					_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 					if _, err := conn.Write(raw); err != nil {
-						s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "rst"})
+						teardown("local tunnel write failed", err)
 						return
 					}
 					total += int64(len(raw))
-					s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "ack", Offset: total})
+					if aerr := s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "ack", Offset: total}); aerr != nil {
+						teardown("pf ack send failed", aerr)
+						return
+					}
 				case "pf":
 					if m.Cmd == "ack" {
 						if o := atomic.LoadInt64(&acked); m.Offset > o {
@@ -344,6 +402,7 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 
 	// up: 本地 TCP → agent pfdata（512KB 窗口背压）
 	go func() {
+		defer wg.Done()
 		defer half()
 		buf := make([]byte, 48*1024)
 		var sent int64
@@ -358,19 +417,28 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 						case <-done:
 							return
 						case <-time.After(90 * time.Second):
+							teardown("pf send window wait timed out", errors.New("no ack within 90s"))
 							return
 						}
 					}
 					break
 				}
-				s.c.send(&wa.Msg{T: "pfdata", Agent: s.agentID, ID: id, Offset: sent, D: base64.StdEncoding.EncodeToString(buf[:n])})
+				if serr := s.c.send(&wa.Msg{T: "pfdata", Agent: s.agentID, ID: id, Offset: sent, D: base64.StdEncoding.EncodeToString(buf[:n])}); serr != nil {
+					// 发送失败时绝不累加 sent / 继续以更高 Offset 发送：立即终止双方泵。
+					teardown("pfdata send failed", serr)
+					return
+				}
 				sent += int64(n)
 			}
 			if err != nil {
 				if err == io.EOF {
-					s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "eof"})
+					if serr := s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "eof"}); serr != nil {
+						s.logError("[pf] pfend eof for %s not sent: %v", shortID(id), serr)
+					}
 				} else {
-					s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "rst"})
+					if serr := s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: id, Cmd: "rst"}); serr != nil {
+						s.logError("[pf] pfend rst for %s not sent: %v", shortID(id), serr)
+					}
 				}
 				return
 			}
@@ -378,6 +446,7 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 	}()
 
 	<-done
+	wg.Wait()
 }
 
 var errPfSpec = errors.New("bad pf spec")

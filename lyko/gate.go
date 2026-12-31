@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -690,6 +691,19 @@ func simpleReadOnlyArgPolicy(cmd string, args []string, hasPipedInput bool) (boo
 	}
 }
 
+// writeGateConfirmPrompt prints the interactive confirmation prompt using a
+// redacted display copy of dec; dec itself is never modified, so audit and
+// execution continue to use the original command line.
+func writeGateConfirmPrompt(w io.Writer, dec gateDecision, agentID string) {
+	shown := RedactGateForOutput(dec)
+	fmt.Fprintf(w, "[gate: confirm] target=%s action=%s rule=%s\n", RedactForOutput(agentID), shown.Action, shown.Rule)
+	fmt.Fprintf(w, "  reason: %s\n", shown.Reason)
+	if shown.Cmd != "" {
+		fmt.Fprintf(w, "  cmd:    %s\n", shown.Cmd)
+	}
+	fmt.Fprint(w, "Proceed? [y/N]: ")
+}
+
 // enforceGateCLI applies the 3-tier gate for one-shot CLI invocations.
 // Returns (auditDecision, allowed). On denial, emits structured output and exits with exitDenied.
 func enforceGateCLI(dec gateDecision, agentID string, o *options, jsonOut bool, audit *clientAuditLogger) string {
@@ -718,12 +732,7 @@ func enforceGateCLI(dec gateDecision, agentID string, o *options, jsonOut bool, 
 			failOutGate(jsonOut, exitDenied, "confirm_required", msg, agentID, &dec)
 			return "confirm_required"
 		}
-		fmt.Fprintf(os.Stderr, "[gate: confirm] target=%s action=%s rule=%s\n", agentID, dec.Action, dec.Rule)
-		fmt.Fprintf(os.Stderr, "  reason: %s\n", dec.Reason)
-		if dec.Cmd != "" {
-			fmt.Fprintf(os.Stderr, "  cmd:    %s\n", dec.Cmd)
-		}
-		fmt.Fprint(os.Stderr, "Proceed? [y/N]: ")
+		writeGateConfirmPrompt(os.Stderr, dec, agentID)
 		rd := bufio.NewReader(os.Stdin)
 		ans, _ := rd.ReadString('\n')
 		ans = strings.TrimSpace(strings.ToLower(ans))
