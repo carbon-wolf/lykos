@@ -784,6 +784,47 @@ func TestN1DryRunExecSemanticsPreserved(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name, input string
+		args        []string
+		code        int
+		tier, want  string
+	}{
+		{"stdin too long", strings.Repeat(" ", 1<<20-6) + "whoamiX", []string{"gate-check", "--stdin"}, exitUsage, "", ""},
+		{"stdin too long real", strings.Repeat(" ", 1<<20-6) + "whoamiX", []string{"exec", "--stdin"}, exitUsage, "", ""},
+		{"stdin mixed", "whoami", []string{"exec", "--dry-run", "--stdin", "hostname"}, exitUsage, "", ""},
+		{"stdin invalid UTF-8", "whoami\xff", []string{"gate-check", "--stdin"}, exitUsage, "", ""},
+		{"stdin NUL", "whoami\x00", []string{"run", "--dry-run", "--stdin"}, exitUsage, "", ""},
+		{"stdin quotes", "\ufeff  echo {\"text\":\"你好 'A B'\"}\r\n  echo $value  \r\n", []string{"gate-check", "--stdin"}, exitOK, tierConfirm, "  echo {\"text\":\"你好 'A B'\"}\r\n  echo $value  "},
+		{"stdin LF", "echo \"a b\"\n  echo '中文'\n", []string{"exec", "--dry-run", "--stdin"}, exitOK, tierConfirm, "echo \"a b\"\n  echo '中文'"},
+		{"stdin secret", "whoami\necho --password \"TestSecret 4711\"\n", []string{"run", "--dry-run", "--stdin"}, exitOK, tierConfirm, ""},
+		{"stdin denied", "whoami\nrm -rf /\n", []string{"exec", "--dry-run", "--stdin", "--yes"}, exitDenied, tierDeny, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := hub.connCount()
+			res, audit, _ := run(t, append([]string{"--json"}, tc.args...), tc.input, true)
+			if hub.connCount() != before {
+				t.Error("unexpected hub connection")
+			}
+			if _, err := os.Stat(audit); !os.IsNotExist(err) {
+				t.Errorf("unexpected audit file: %v", err)
+			}
+			n1AssertNoSecret(t, "output", res.stdout+res.stderr, "TestSecret", "4711")
+			if res.code != tc.code {
+				t.Fatalf("exit=%d, want %d", res.code, tc.code)
+			}
+			m := decodeJSONObject(t, res.stdout)
+			if tc.tier != "" {
+				g := jsonGate(t, m)
+				if g["tier"] != tc.tier || tc.want != "" && g["cmd"] != tc.want {
+					t.Errorf("unexpected gate: %v", g)
+				}
+			} else if m["ok"] != false || m["gate"] != nil {
+				t.Error("invalid input reached gate")
+			}
+		})
+	}
+
 	t.Run("dry-run stdin command", func(t *testing.T) {
 		before := hub.connCount()
 		res, _, _ := run(t, []string{"--json", "exec", "--dry-run", "--stdin"}, "echo hi && echo bye\n", true)

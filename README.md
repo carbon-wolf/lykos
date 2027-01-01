@@ -176,6 +176,28 @@ lyko exec --dry-run --json "systemctl restart nginx"
 
 CLI 的 `--dry-run` 仅支持 `exec`/`run`（`gate-check` 本身即本地预检，可直接使用或显式加 `--dry-run`）；其它子命令和别名传入返回用法错误 `2`，在配置加载、拨号、写文件或创建审计前拒绝。`exec --dry-run` 的 Tier 1 仍返回 `ok=true`、退出 `0` 与 `gate.tier=confirm` 供人工复核，不等同于授权；真实非交互未确认仍返回 `confirm_required`、退出 `5`。已进入 REPL 后，本地 `--dry-run` 由统一命令 intent 校验在分发前拒绝并提示改用独立 CLI（不退出 REPL 进程，不产生业务帧、文件变更、后台任务或成功审计）；REPL 同样拒绝未知/不支持的本地选项与缺值、非法值。`exec` 首个位置参数或 `--` 之后整体原样属于远端命令正文，不按本地选项扫描；raw shell 保持既定独立边界，不叠加逐行门禁。
 
+**PowerShell 多行预检**。含 JSON、引号或 `$` 的内容可以用单引号 here-string 传给 `--stdin`。下面两次调用都只做本地预检，示例中的 JSON 是命令正文的一部分。
+
+```powershell
+& {
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $payload = @'
+echo {"text":"你好 'A B'"}
+  echo $value
+'@
+    $check = $payload | .\lyko.exe --json gate-check --stdin | ConvertFrom-Json
+    $dry = $payload | .\lyko.exe --json exec --dry-run --stdin | ConvertFrom-Json
+    $check.gate.tier
+    $check.gate.cmd -ceq $payload
+    $dry.gate.cmd -ceq $payload
+}
+```
+
+预期依次为 `confirm`、`True`、`True`。先检查本地 `$payload` 中的引号和变量，再比较 `ConvertFrom-Json` 解码后的 `gate.cmd`（命中脱敏规则的字段会被遮盖）。预检只检查门禁，无法验证目标端解释器是否接受这段语法。不要把未脱敏的凭据放进样例。
+
+`exec`、`run` 和 `gate-check` 的 `--stdin` 最多读取 1 MiB UTF-8 文本，按原始字节计算，含 BOM 和管道换行。去掉开头一个 UTF-8 BOM 和末尾一个 LF 或 CRLF，保留正文缩进、引号和内部换行。超限、空白、无效 UTF-8、NUL 或同时提供命令参数均在本地返回用法错误（退出码 `2`），不会执行截断的命令。
+
+
 REPL 与 CLI 共用命令名/选项别名与规范名，但 REPL 本地选项解析有以下可观察变化：非 `exec` 命令的本地选项在首个位置参数之后仍会被识别，直到 `--` 截断为止（例如 `get remote local --resume` 会启用续传，`ls . --recursive` 会递归列出，`--relay/--urelay/--timeout` 等命令表内选项同样生效）；以 `-` 开头的路径或文本必须放在 `--` 之后（如 `get -- -remote-file local`），否则会被当作本地选项拒绝。`--relay` 与 `--urelay` 同时传入会在拨号前以用法错误拒绝；`--relay` 全程只走 WSS 中继，不进入 UDP/STUN、不复用已有 P2P 链路；`--urelay` 跳过直连并仅复用/建立 `udp-relay` 链路，但新链路握手阶段仍会交换候选（可能调用 STUN/Cands），该残留留待 N1.5 R2 校正。限速、`--tar` 等只支持 WSS 的组合会在结果 `mode`、`p2pNote` 或 `pathNote` 中明确实际 WSS 路径，不借此扩大数据可见范围。REPL 的 `get`/`put`（含 `--bg`、`get --sync --delete` 与 `put -r`）在启动前创建批准对象，冻结实际节点、连接实例/代次、动作、源目标、选项与同步删除计划；后台任务使用冻结目标且不读取变化后的当前目标，切换节点（`use`/自动切换）、重连或计划/选项变化会使原批准失效，并阻止任何新的文件派发（含首个 P2P/WSS 派发）、后续只读 `stat`/baseline snapshot 与 P2P→WSS fallback（已进入飞行中的单次尝试可按冻结旧目标结束）。`put -r` 的树级批准在远端枚举/派发前校验，并为每个文件派生共享冻结连接/目标 epoch/节点的子批准；`put -r` 目录上传拒绝以符号链接/重解析点作为本地根或遍历条目、拒绝非普通文件，遍历/元数据错误在派发前整体失败（零业务帧，较旧行为收紧）；`put -r --tar` 的 `tarPut` 当前只做派发前树级校验，流内尚无分块批准钩子，作为后续统一项保留。
 
 执行与任务结果区分请求是否发出、取消是否被确认及远端终态：排队/写权等待/发送/回执共享同一有限截止，耗尽后不再发新请求；未知任务状态不视为终态、也不确认取消。节点 `lykod` 新实现只在进程真正终止后回报终态；但旧版 `3374274` 节点的 `job_kill` 会先写 `killed` 再尝试结束进程。新控制端对 `job_kill` 的首个非 “already …” `killed` 弱回执保守处理为未确认并在剩余预算内轮询，预算耗尽返回退出码 `3` + 结果未知；`job_poll`/`jobLog` 的 `killed` 仍只能按协议终态展示，新旧节点线上无法区分，混跑时可能提前显示 `killed`，需升级节点或人工核对，不能仅据此声称进程树已停止。

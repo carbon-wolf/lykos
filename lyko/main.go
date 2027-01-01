@@ -560,9 +560,9 @@ const usageText = `lyko — terminal-first fleet ops shell
 
 子命令（节点与执行）:
   nodes | list | agents | status   列出在线节点（id/user/host/arch/ver/elevated/integrity/…）
-  exec  [-a id] [-y|--yes] [--dry-run] [--timeout 30s] [--max 1048576] [--stdin] [--async] <命令>
+  exec  [-a id] [-y|--yes] [--dry-run] [--timeout 30s] [--max 1048576] [--async] (<命令> | --stdin)
                                    执行命令（经过三层确定性安全门禁并写入审计日志）
-  gate-check [--dry-run] <命令>    本地预检命令门禁分级（allow / confirm / deny），不连接服务端
+  gate-check [--dry-run] (<命令> | --stdin)    本地预检命令门禁分级（allow / confirm / deny），不连接服务端
   jobs  [-a id]                    列出后台 job（含运行中/已结束）
   joblog [-a id] [--follow] [--timeout 60s] <job>
                                    取 job 输出（--follow 等到结束）
@@ -624,6 +624,7 @@ const usageText = `lyko — terminal-first fleet ops shell
   --ca-cert <path>     用指定 PEM 证书/私有 CA 校验 lykohub（默认使用系统根证书；支持 LYKO_CA_CERT）
   --insecure[=bool]    显式跳过服务端证书校验并允许明文 ws://（仅限调试；支持 LYKO_INSECURE=1）
   -y, --yes            自动确认 Tier 1 (confirm) 门禁操作（对 Tier 2 硬拒绝无效）
+  --stdin              exec/run/gate-check 从标准输入读取 UTF-8 命令（最多 1 MiB），不能同时提供命令参数
   --dry-run            仅对 exec/run 做本地门禁预检（输出决策，不拨号、不执行）；gate-check 本身即本地预检，可直接使用或加 --dry-run；
                        其它子命令（含别名、help、交互 REPL）传 --dry-run 返回用法错误 2
   --json / --text      强制 JSON 或人类可读文本（非终端默认 JSON）
@@ -692,16 +693,12 @@ func main() {
 	activeAudit = newClientAuditLogger(o.auditLog)
 
 	if cmd == "gate-check" {
-		line := strings.TrimSpace(strings.Join(rest, " "))
-		if o.stdinCmd {
-			b, rerr := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
-			if rerr != nil {
-				failOut(jsonOut, exitUsage, "read stdin: "+rerr.Error(), o.agent)
-			}
-			line = strings.TrimSpace(string(b))
+		line, err := commandInput(rest, o.stdinCmd, os.Stdin)
+		if err != nil {
+			failOut(jsonOut, exitUsage, err.Error(), o.agent)
 		}
 		if line == "" {
-			failOut(jsonOut, exitUsage, "usage: lyko gate-check <command>", o.agent)
+			failOut(jsonOut, exitUsage, "usage: lyko gate-check (<command> | --stdin)", o.agent)
 		}
 		dec := evaluateExec(line)
 		ok := dec.Tier != tierDeny
@@ -749,16 +746,12 @@ func main() {
 		}
 
 	case "exec", "run":
-		line := strings.TrimSpace(strings.Join(rest, " "))
-		if o.stdinCmd {
-			b, rerr := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
-			if rerr != nil {
-				failOut(jsonOut, exitUsage, "read stdin: "+rerr.Error(), o.agent)
-			}
-			line = strings.TrimSpace(string(b))
+		line, err := commandInput(rest, o.stdinCmd, os.Stdin)
+		if err != nil {
+			failOut(jsonOut, exitUsage, err.Error(), o.agent)
 		}
 		if line == "" {
-			failOut(jsonOut, exitUsage, "usage: lyko exec [-a id] [-y|--yes] [--dry-run] [--timeout 30s] [--async] <command>", o.agent)
+			failOut(jsonOut, exitUsage, "usage: lyko exec [-a id] [-y|--yes] [--dry-run] [--timeout 30s] [--async] (<command> | --stdin)", o.agent)
 		}
 		dec := evaluateExec(line)
 		if o.dryRun {

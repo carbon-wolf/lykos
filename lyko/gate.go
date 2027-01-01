@@ -116,7 +116,7 @@ var sensitivePathPatterns = []*regexp.Regexp{
 func evaluateExec(cmd string) gateDecision {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
-		return gateDecision{Tier: tierConfirm, Rule: "empty-cmd", Reason: "empty command", Action: "exec", Cmd: trimmed}
+		return gateDecision{Tier: tierConfirm, Rule: "empty-cmd", Reason: "empty command", Action: "exec", Cmd: cmd}
 	}
 
 	// 1. Tier 2 hard-deny always wins first (even if quoted/piped/chained).
@@ -127,19 +127,19 @@ func evaluateExec(cmd string) gateDecision {
 				Rule:   r.name,
 				Reason: r.reason,
 				Action: "exec",
-				Cmd:    trimmed,
+				Cmd:    cmd,
 			}
 		}
 	}
 
 	// 2. Reject multi-line scripts or obfuscated/encoded shells from Tier 0.
-	if strings.ContainsAny(trimmed, "\r\n") {
+	if strings.ContainsAny(cmd, "\r\n") {
 		return gateDecision{
 			Tier:   tierConfirm,
 			Rule:   "multiline-script",
 			Reason: "multi-line command requires confirmation",
 			Action: "exec",
-			Cmd:    trimmed,
+			Cmd:    cmd,
 		}
 	}
 
@@ -151,7 +151,7 @@ func evaluateExec(cmd string) gateDecision {
 			Rule:   "parse-ambiguous",
 			Reason: parseErr,
 			Action: "exec",
-			Cmd:    trimmed,
+			Cmd:    cmd,
 		}
 	}
 	if unsafeMeta != "" {
@@ -160,11 +160,11 @@ func evaluateExec(cmd string) gateDecision {
 			Rule:   "shell-metachar",
 			Reason: fmt.Sprintf("command uses shell operator %q (fail-closed)", unsafeMeta),
 			Action: "exec",
-			Cmd:    trimmed,
+			Cmd:    cmd,
 		}
 	}
 	if len(segments) == 0 {
-		return gateDecision{Tier: tierConfirm, Rule: "empty-pipeline", Reason: "no command tokens", Action: "exec", Cmd: trimmed}
+		return gateDecision{Tier: tierConfirm, Rule: "empty-pipeline", Reason: "no command tokens", Action: "exec", Cmd: cmd}
 	}
 
 	// 4. Every segment in a simple pipeline must be strictly read-only AND free of sensitive path reads.
@@ -175,7 +175,7 @@ func evaluateExec(cmd string) gateDecision {
 				Rule:   "sensitive-path",
 				Reason: reason,
 				Action: "exec",
-				Cmd:    trimmed,
+				Cmd:    cmd,
 			}
 		}
 		if ok, reason := isReadOnlySegment(seg, i > 0); !ok {
@@ -184,7 +184,7 @@ func evaluateExec(cmd string) gateDecision {
 				Rule:   "non-readonly",
 				Reason: reason,
 				Action: "exec",
-				Cmd:    trimmed,
+				Cmd:    cmd,
 			}
 		}
 	}
@@ -194,7 +194,7 @@ func evaluateExec(cmd string) gateDecision {
 		Rule:   "readonly-allowlist",
 		Reason: "all pipeline segments match read-only allowlist",
 		Action: "exec",
-		Cmd:    trimmed,
+		Cmd:    cmd,
 	}
 }
 
