@@ -384,6 +384,7 @@ type CommitStage struct {
 	tempPath   string
 	baseline   FileSnapshot
 	createInfo os.FileInfo
+	identity   *os.File // pins the original inode across writer Close, until finalization
 
 	// mu protects the handle/writer state and terminal fields; finalMu
 	// serializes Commit and Abort so repeated finalization acts at most once.
@@ -460,23 +461,26 @@ func (fc *FileCommitter) NewStageWithBaseline(target string, baseline FileSnapsh
 func (fc *FileCommitter) newStageFile(target string, base FileSnapshot) (*CommitStage, error) {
 	dir := filepath.Dir(target)
 	pattern := "." + sanitizeCommitBase(filepath.Base(target)) + ".commit-*"
+	return fc.createStage(dir, pattern, target, base)
+}
+
+func (fc *FileCommitter) createStage(dir, pattern, target string, base FileSnapshot) (*CommitStage, error) {
 	f, err := fc.Ops.CreateTemp(dir, pattern)
 	if err != nil {
 		return nil, fmt.Errorf("create exclusive staging file: %w", err)
 	}
-	p := f.Name()
-	info := commitHandleInfo(f)
-	if info == nil {
-		if fi, lerr := fc.Ops.Lstat(p); lerr == nil {
-			info = fi
-		}
+	info, err := f.Stat()
+	if err != nil {
+		// Without the handle identity we cannot safely unlink this path.
+		return nil, errors.Join(fmt.Errorf("stat staging file: %w", err), fc.Ops.Close(f))
 	}
-	if info == nil {
-		_ = fc.Ops.Close(f)
-		_ = fc.Ops.Remove(p)
-		return nil, fmt.Errorf("stat staging file %s: identity unavailable", p)
+	s := &CommitStage{fc: fc, target: target, tempPath: f.Name(), baseline: base, handle: f, createInfo: info}
+	s.identity, err = s.pinIdentity()
+	if err != nil {
+		// Keep the original descriptor open during the ownership check.
+		return nil, errors.Join(err, s.removeOwnedTemp(), fc.Ops.Close(f))
 	}
-	return &CommitStage{fc: fc, target: target, tempPath: p, baseline: base, handle: f, createInfo: info}, nil
+	return s, nil
 }
 
 // NewScratch creates an exclusive intermediate staging file with no target.
@@ -489,23 +493,7 @@ func (fc *FileCommitter) NewScratch(dir, pattern string) (*CommitStage, error) {
 	if strings.TrimSpace(pattern) == "" {
 		pattern = ".commit-scratch-*"
 	}
-	f, err := fc.Ops.CreateTemp(dir, pattern)
-	if err != nil {
-		return nil, fmt.Errorf("create exclusive staging file: %w", err)
-	}
-	p := f.Name()
-	info := commitHandleInfo(f)
-	if info == nil {
-		if fi, lerr := fc.Ops.Lstat(p); lerr == nil {
-			info = fi
-		}
-	}
-	if info == nil {
-		_ = fc.Ops.Close(f)
-		_ = fc.Ops.Remove(p)
-		return nil, fmt.Errorf("stat staging file %s: identity unavailable", p)
-	}
-	return &CommitStage{fc: fc, tempPath: p, handle: f, createInfo: info}, nil
+	return fc.createStage(dir, pattern, "", FileSnapshot{})
 }
 
 // AdoptStage takes ownership of an existing exclusive staging file created by
@@ -545,10 +533,18 @@ func (fc *FileCommitter) AdoptStage(target, stagePath string, h CommitHandle, ba
 	if base.Exists && base.IsRegular && (!base.HasSHA || base.SHA256 == "") {
 		return nil, fmt.Errorf("file commit: baseline for existing regular target %s lacks sha256; refusing metadata-only baseline", target)
 	}
-	return &CommitStage{
+	if info := commitHandleInfo(h); info != nil && !os.SameFile(info, fi) {
+		return nil, fmt.Errorf("adopted staging path %s does not match handle", stagePath)
+	}
+	s := &CommitStage{
 		fc: fc, target: target, tempPath: stagePath, baseline: base,
 		handle: h, closed: h == nil, createInfo: fi,
-	}, nil
+	}
+	s.identity, err = s.pinIdentity()
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // Write writes to the staged handle through the instance Write op.
@@ -647,6 +643,26 @@ func (s *CommitStage) finishWriter() error {
 	return nil
 }
 
+// checkOwnership is also used before metadata changes and just before rename.
+// Like the target snapshot, it cannot exclude an external race after Lstat.
+func (s *CommitStage) checkOwnership() error {
+	fi, err := s.fc.Ops.Lstat(s.tempPath)
+	if err != nil {
+		return fmt.Errorf("stat staging file: %w", err)
+	}
+	if s.createInfo == nil || !os.SameFile(s.createInfo, fi) {
+		return fmt.Errorf("staging path %s no longer belongs to this attempt", s.tempPath)
+	}
+	return nil
+}
+
+func (s *CommitStage) releaseIdentity() {
+	if s.identity != nil {
+		_ = s.identity.Close()
+		s.identity = nil
+	}
+}
+
 // removeOwnedTemp removes the staging file only while it is still the exact
 // file created/adopted by this stage (os.SameFile). If the path vanished it is
 // considered consumed (e.g. rename succeeded); if it was replaced by someone
@@ -658,7 +674,6 @@ func (s *CommitStage) removeOwnedTemp() error {
 		return nil
 	}
 	temp := s.tempPath
-	info := s.createInfo
 	s.mu.Unlock()
 	if temp == "" {
 		s.mu.Lock()
@@ -666,18 +681,14 @@ func (s *CommitStage) removeOwnedTemp() error {
 		s.mu.Unlock()
 		return nil
 	}
-	fi, err := s.fc.Ops.Lstat(temp)
-	if err != nil {
+	if err := s.checkOwnership(); err != nil {
 		if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
 			s.mu.Lock()
 			s.removed = true
 			s.mu.Unlock()
 			return nil
 		}
-		return fmt.Errorf("stat staging file for cleanup: %w", err)
-	}
-	if info != nil && !os.SameFile(info, fi) {
-		return fmt.Errorf("staging path %s no longer belongs to this attempt; refusing to remove it", temp)
+		return fmt.Errorf("refusing to remove staging file: %w", err)
 	}
 	if err := s.fc.Ops.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
 		return fmt.Errorf("remove staging file %s: %w", temp, err)
@@ -721,6 +732,7 @@ func (s *CommitStage) Abort() error {
 	}
 	s.terminal = true
 	s.mu.Unlock()
+	defer s.releaseIdentity()
 	cerr := s.abortResources()
 	res := CommitResult{
 		Outcome: CommitNotCommitted, Target: s.target, Err: errors.New("file commit: staging file was aborted"),
@@ -759,6 +771,7 @@ func (s *CommitStage) Commit(exp CommitExpectation) CommitResult {
 		}
 	}
 
+	defer s.releaseIdentity()
 	fail := func(outcome CommitOutcome, err error, size int64, sha string) CommitResult {
 		cerr := s.abortResources()
 		res := CommitResult{
@@ -780,6 +793,9 @@ func (s *CommitStage) Commit(exp CommitExpectation) CommitResult {
 		return fail(CommitNotCommitted, errors.New("file commit: baseline for existing regular target lacks sha256; refusing metadata-only baseline"), 0, "")
 	}
 	if err := s.finishWriter(); err != nil {
+		return fail(CommitNotCommitted, err, 0, "")
+	}
+	if err := s.checkOwnership(); err != nil {
 		return fail(CommitNotCommitted, err, 0, "")
 	}
 	if exp.Mode != 0 {
@@ -823,6 +839,10 @@ func (s *CommitStage) Commit(exp CommitExpectation) CommitResult {
 			release()
 			return fail(CommitNotCommitted, err, gotSize, gotSHA)
 		}
+	}
+	if err := s.checkOwnership(); err != nil {
+		release()
+		return fail(CommitNotCommitted, err, gotSize, gotSHA)
 	}
 	if rerr := s.fc.Ops.Rename(s.tempPath, target); rerr != nil {
 		cur2 := s.fc.Snapshot(target, s.baseline.HasSHA)

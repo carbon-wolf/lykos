@@ -432,6 +432,50 @@ func TestN11FileCommitAbortOwnership(t *testing.T) {
 		}
 	})
 
+	for _, late := range []bool{false, true} {
+		name := "replace-before-commit"
+		if late {
+			name = "replace-before-rename"
+		}
+		t.Run(name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "target.bin")
+			fcTestMustWrite(t, target, "old-good")
+			stage, err := fc.NewStage(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stage.Abort()
+			if err := stage.WriteAll([]byte("same")); err != nil {
+				t.Fatal(err)
+			}
+			if err := stage.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the original inode alive even on filesystems that recycle
+			// it immediately. Matching content alone cannot prove ownership.
+			swap := func() error {
+				if err := os.Rename(stage.Path(), stage.Path()+".old"); err != nil {
+					t.Fatal(err)
+				}
+				fcTestMustWrite(t, stage.Path(), "same")
+				return nil
+			}
+			exp := CommitExpectation{WantSize: 4}
+			if late {
+				exp.BeforeReplace = swap
+			} else {
+				swap()
+			}
+			res := stage.Commit(exp)
+			if res.Outcome != CommitNotCommitted || res.Err == nil || !strings.Contains(res.Err.Error(), "no longer belongs") {
+				t.Fatalf("commit with replaced stage = %+v", res)
+			}
+			if fcTestMustRead(t, target) != "old-good" || fcTestMustRead(t, stage.Path()) != "same" {
+				t.Fatal("commit changed target or replacement")
+			}
+		})
+	}
+
 	t.Run("abort-never-removes-stranger-at-old-temp-path", func(t *testing.T) {
 		stage, err := fc.NewStage(target)
 		if err != nil {
