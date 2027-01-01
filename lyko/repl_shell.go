@@ -57,6 +57,9 @@ func (r *replState) finishRawShell(reason, errMsg string) error {
 	rec := r.shellRec
 	r.shellRec = nil
 	r.shellOn = false
+	r.shellPTY = false
+	r.ptyNodeEpoch = 0
+	r.ptyTargetEpoch = 0
 	r.shellID = ""
 	if rec == nil {
 		return nil
@@ -186,13 +189,31 @@ func (r *replState) abortRawShell(reason string, cause error, entry clientAuditE
 
 func (r *replState) cmdRawShell(rest string) {
 	rest = strings.TrimSpace(rest)
-	if rest != "--unsafe" {
+	fields := strings.Fields(rest)
+	if len(fields) == 0 || fields[0] != "--unsafe" {
 		if rest == "" {
 			fmt.Fprintln(console, "raw shell 默认禁用：它是不安全的有状态交互 Shell，会话内没有逐行安全门禁。")
 		} else {
 			fmt.Fprintf(console, "unknown shell arguments %q\n", RedactForOutput(rest))
 		}
-		fmt.Fprintln(console, "如确需进入，请显式执行：shell --unsafe（需要真实交互 TTY）")
+		fmt.Fprintln(console, "如确需进入，请显式执行：shell --unsafe [--pty|--line]（需要真实交互 TTY）")
+		return
+	}
+	wantPTY, wantLine := false, false
+	for _, f := range fields[1:] {
+		switch f {
+		case "--pty":
+			wantPTY = true
+		case "--line":
+			wantLine = true
+		default:
+			fmt.Fprintf(console, "unknown shell arguments %q\n", RedactForOutput(rest))
+			fmt.Fprintln(console, "如确需进入，请显式执行：shell --unsafe [--pty|--line]（需要真实交互 TTY）")
+			return
+		}
+	}
+	if len(fields) > 2 {
+		fmt.Fprintln(console, "shell: --pty 与 --line 只能选择一个且不能重复")
 		return
 	}
 	if reason := r.rawShellBlockedReason(); reason != "" {
@@ -202,20 +223,65 @@ func (r *replState) cmdRawShell(rest string) {
 	if !r.ensureAgent() {
 		return
 	}
-	fmt.Fprintln(console, "[!] 即将进入不安全的有状态 raw Shell：会话内不做逐行 Tier 1 审核，也没有续行/解释器沙箱；所有输入将直接送入远端 shell。")
-	fmt.Fprintln(console, "    会话强制本地脱敏录制；硬禁可使用 lykod -no-shell、lykohub -disable-shell 或 lykod -read-only。")
-	r.startUnsafeRawShell()
+	c := r.getC()
+	a := c.agentByID(c.cur)
+	canPTY := r.canPTYPassthrough()
+	usePTY := false
+	switch {
+	case wantLine:
+		usePTY = false
+	case wantPTY:
+		if !canPTY {
+			fmt.Fprintln(console, "[shell] 当前控制端未处于交互 raw 终端模式，无法使用 PTY shell（不要设置 AGCTL_PLAIN）")
+			return
+		}
+		if a == nil || !agentSupportsPTY(a) {
+			fmt.Fprintln(console, "[shell] 目标节点未声明 PTY 支持（需要 litenode/0.5.0+）；可改用 shell --unsafe --line")
+			return
+		}
+		usePTY = true
+	default:
+		usePTY = canPTY && agentSupportsPTY(a)
+	}
+	if usePTY {
+		fmt.Fprintln(console, "[!] 即将进入不安全的有状态 PTY Shell（完整终端）：会话内不做逐行 Tier 1 审核，所有输入将直接送入远端 shell。")
+		fmt.Fprintln(console, "    强制本地录制。输入仅记录事件，输出按模式脱敏。远端回显仍可能含敏感数据。")
+		fmt.Fprintln(console, "    离开：Ctrl-]（向远端发送停止请求）；在远端输入 exit / Ctrl-D 可正常退出。")
+	} else {
+		fmt.Fprintln(console, "[!] 即将进入不安全的有状态 raw Shell：会话内不做逐行 Tier 1 审核，也没有续行/解释器沙箱；所有输入将直接送入远端 shell。")
+		fmt.Fprintln(console, "    会话强制本地脱敏录制；硬禁可使用 lykod -no-shell、lykohub -disable-shell 或 lykod -read-only。")
+	}
+	r.startUnsafeRawShellMode(usePTY)
 }
 
+// startUnsafeRawShell preserves the historical pipe/line mode entry used by
+// tests and callers that explicitly do not want a full terminal.
 func (r *replState) startUnsafeRawShell() {
+	r.startUnsafeRawShellMode(false)
+}
+
+func (r *replState) startUnsafeRawShellMode(pty bool) {
 	if reason := r.rawShellBlockedReason(); reason != "" {
 		fmt.Fprintln(console, "[raw shell refused] "+RedactForOutput(reason))
 		return
 	}
+	if pty && !r.canPTYPassthrough() {
+		fmt.Fprintln(console, "[raw shell refused] 完整 PTY 模式需要交互终端 raw 输入通道（不要设置 AGCTL_PLAIN）")
+		return
+	}
 	c := r.getC()
-	agentID := c.cur
+	agentID := c.currentAgent()
+	targetEpoch, nodeEpoch := c.targetEpochValue(), c.observedEpoch(agentID)
+	if pty && (nodeEpoch == 0 || !agentSupportsPTY(c.agentByID(agentID))) {
+		fmt.Fprintln(console, "[shell] PTY target unavailable")
+		return
+	}
 	shellID := c.nextID("sh")
-	rec, err := newShellRecorder(r.shellRecordDir(), agentID, shellID)
+	recMode := shellRecordMode
+	if pty {
+		recMode = shellRecordModePTY
+	}
+	rec, err := newShellRecorderMode(r.shellRecordDir(), agentID, shellID, recMode)
 	if err != nil {
 		fmt.Fprintf(console, "[raw shell refused] 无法开始会话录制：%s\n", RedactForOutput(err.Error()))
 		activeAudit.Log(clientAuditEntry{
@@ -228,8 +294,23 @@ func (r *replState) startUnsafeRawShell() {
 	r.shellOn = true
 	r.shellID = shellID
 	r.shellRec = rec
+	r.shellPTY = pty
+	r.ptyEndClean = false
 	recPath := rec.Path()
-	if err := c.send(&wa.Msg{T: "shell_start", Agent: agentID, ID: shellID}); err != nil {
+	startMsg := &wa.Msg{T: "shell_start", Agent: agentID, ID: shellID}
+	if pty {
+		r.ptyNodeEpoch, r.ptyTargetEpoch = nodeEpoch, targetEpoch
+		if !r.ptySessionCurrent(c) {
+			return
+		}
+		cols, rows, ok := r.ptyTerminalSize()
+		if !ok {
+			cols, rows = 80, 24
+		}
+		startMsg.State = "pty"
+		startMsg.D = fmt.Sprintf("%d,%d", cols, rows)
+	}
+	if err := c.send(startMsg); err != nil {
 		cause := fmt.Errorf("send shell_start: %w", err)
 		closeErr := r.finishRawShell("send_error", cause.Error())
 		auditErr := cause.Error()
@@ -247,10 +328,17 @@ func (r *replState) startUnsafeRawShell() {
 		Source: replShellAuditSource, Agent: agentID, Action: "shell_open", Target: shellID,
 		Session: shellID, Recording: recPath, Decision: "unsafe_flag", OK: true, ExitCode: exitOK,
 	})
-	fmt.Fprintln(console, "[UNSAFE RAW SHELL] 已进入不安全的有状态交互 Shell；入场后没有逐行安全门禁，所有输入将直接发送，审计中标记为 raw/unsafe-raw。")
-	fmt.Fprintln(console, "  需要硬禁请使用 lykod -no-shell / lykohub -disable-shell；需要节点写保护请使用 lykod -read-only。")
-	fmt.Fprintf(console, "  [session recording: redacted] %s\n", RedactForOutput(recPath))
-	fmt.Fprintln(console, "  (:quit / exit 结束并落盘；Ctrl-C 清空当前行)")
+	if pty {
+		fmt.Fprintln(console, "[UNSAFE RAW PTY SHELL] 已请求 PTY 交互会话。没有逐行安全门禁，所有输入将直接发送。")
+		fmt.Fprintln(console, "  需要硬禁可在 lykod.json 设置 allowShell:false，或在 hub 加 -disable-shell；需要节点写保护请使用只读配置。")
+		fmt.Fprintf(console, "  [session recording: redacted] %s\n", RedactForOutput(recPath))
+		fmt.Fprintln(console, "  (Ctrl-] 本地离开并请求停止远端 shell；远端 exit / Ctrl-D 正常退出)")
+	} else {
+		fmt.Fprintln(console, "[UNSAFE RAW SHELL] 已进入不安全的有状态交互 Shell；入场后没有逐行安全门禁，所有输入将直接发送，审计中标记为 raw/unsafe-raw。")
+		fmt.Fprintln(console, "  需要硬禁请使用 lykod -no-shell / lykohub -disable-shell；需要节点写保护请使用 lykod -read-only。")
+		fmt.Fprintf(console, "  [session recording: redacted] %s\n", RedactForOutput(recPath))
+		fmt.Fprintln(console, "  (:quit / exit 结束并落盘；Ctrl-C 清空当前行)")
+	}
 }
 
 // handleShellLine 是原始交互 Shell 的唯一发送入口。入场后不再做逐行意图识别或 Tier 1 确认；
@@ -351,6 +439,17 @@ func (r *replState) handleShellOutput(m wa.Msg) {
 			r.abortRawShell("record_error", fmt.Errorf("record output: %w", err), clientAuditEntry{Action: "shell_record"})
 			return
 		}
+	}
+	if r.shellPTY {
+		// Full PTY output already contains CRLF and terminal control sequences;
+		// bypass the line editor/normalizer and write it verbatim.
+		if m.D != "" {
+			r.ptyWrite(m.D)
+		}
+		if m.E != "" {
+			r.ptyWrite(m.E)
+		}
+		return
 	}
 	if m.D != "" {
 		fmt.Fprint(console, m.D)

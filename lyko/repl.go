@@ -31,13 +31,12 @@ var replCommands = []string{
 var curPfSess *pfSess // REPL 当前 pf 会话（pf stop 用）
 
 var replHelp = map[string]string{
-	"tasks":  "tasks                     查看 REPL 后台正在运行的 get/put 任务数",
-	"nodes":  "nodes | agents | list     刷新并列出在线节点（* 标记当前目标）",
-	"agents": "agents | list | nodes     刷新并列出在线节点（* 标记当前目标）",
-	"use":    "use <id|->                选择当前目标（在线 id 或唯一前缀；- 切回上一个）",
-	"exec":   "exec [--async] [--timeout 60s] [-y] <cmd>  执行命令（经过三层安全门禁；Ctrl-C 可中断）",
-
-	"shell":      "shell --unsafe            进入不安全 raw shell（需真实 TTY + 显式 --unsafe；无逐行门禁；脱敏录制；:quit / exit 返回）",
+	"tasks":      "tasks                     查看 REPL 后台正在运行的 get/put 任务数",
+	"nodes":      "nodes | agents | list     刷新并列出在线节点（* 标记当前目标）",
+	"agents":     "agents | list | nodes     刷新并列出在线节点（* 标记当前目标）",
+	"use":        "use <id|->                选择当前目标（在线 id 或唯一前缀；- 切回上一个）",
+	"exec":       "exec [--async] [--timeout 60s] [-y] <cmd>  执行命令（经过三层安全门禁；Ctrl-C 可中断）",
+	"shell":      "shell --unsafe [--pty|--line]  进入不安全 raw shell（需真实 TTY；兼容节点自动选择 PTY，Ctrl-] 离开；强制脱敏录制）；旧节点/其他节点回退逐行模式",
 	"get":        "get [-r] [--resume] [--bg] [--parallel N] [-z] [--segments N] [--tar] [--sync] [--delete] [--skip-existing] <remote> [local]  下载（校验 sha256；--bg 后台不阻塞 REPL）",
 	"put":        "put [-r] [--resume] [--bg] [--parallel N] [-z] [--tar] [--sync] [--skip-existing] <local> <remote>  上传（校验 sha256；--bg 后台不阻塞 REPL）",
 	"ls":         "ls [-r] [path]            列出远端目录（-r 递归）",
@@ -66,18 +65,22 @@ var replHelp = map[string]string{
 }
 
 type replState struct {
-	c           *ctl
-	ed          *lineEditor
-	opts        *options
-	shellOn     bool
-	shellID     string
-	shellRec    *shellRecorder
-	shellTTY    func() bool
-	prev        string
-	quit        bool
-	guidePrompt string
-	mu          sync.Mutex
-	keyLabels   []string
+	c              *ctl
+	ed             *lineEditor
+	opts           *options
+	shellOn        bool
+	shellPTY       bool
+	ptyEndClean    bool
+	ptyNodeEpoch   uint64
+	ptyTargetEpoch uint64
+	shellID        string
+	shellRec       *shellRecorder
+	shellTTY       func() bool
+	prev           string
+	quit           bool
+	guidePrompt    string
+	mu             sync.Mutex
+	keyLabels      []string
 }
 
 func runREPL(c *ctl, o *options) {
@@ -229,6 +232,9 @@ func (r *replState) run() {
 			return
 		}
 		r.handleLine(line)
+		if r.shellOn && r.shellPTY {
+			r.runPTYShell()
+		}
 	}
 }
 
@@ -269,6 +275,9 @@ func (r *replState) asyncMsg(m wa.Msg) {
 	switch m.T {
 	case "agents":
 		// routeMsg already applied this notification in receive order.
+		if r.shellOn && r.shellPTY && !r.ptySessionCurrent(c) {
+			return
+		}
 		if r.shellOn && c.agentByID(c.cur) == nil {
 			r.finishRawShellReport("agent_offline", "target agent went offline")
 			fmt.Fprintln(console, "\n[agent went offline; left shell]")
@@ -280,6 +289,9 @@ func (r *replState) asyncMsg(m wa.Msg) {
 		}
 	case "shell_exit":
 		if r.shellOn && m.ID == r.shellID {
+			if r.shellPTY {
+				r.ptyEndClean = true
+			}
 			r.finishRawShellReport("remote_exit", "remote shell exited")
 			fmt.Fprintln(console, "\n[shell exited]")
 			r.ed.SetPrompt(r.prompt())
@@ -326,6 +338,10 @@ func repError(errStr string, code int) bool {
 }
 
 func (r *replState) handleLine(line string) {
+	if r.shellOn && r.shellPTY {
+		// Full PTY sessions receive raw bytes in runPTYShell, not REPL lines.
+		return
+	}
 	if r.shellOn {
 		control := strings.TrimSpace(line)
 		if control == ":quit" || control == ":q" || control == "exit" {

@@ -18,10 +18,11 @@ import (
 const (
 	shellRecordVersion = 1
 	shellRecordMode    = "unsafe-raw"
+	shellRecordModePTY = "unsafe-raw-pty"
 )
 
 // shellRecordEvent 是本地 Shell 会话录制的一条 JSONL 事件。
-// 录制是与审计独立的会话事件流：input 保存实际发送的 raw shell 命令（发送失败时后接
+// 录制是与审计独立的会话事件流：逐行模式的 input 保存脱敏命令，PTY 仅保存输入事件（发送失败时后接
 // session_end 错误原因），output 保存远端返回；所有 Data/Error/Reason 在落盘前经
 // common 共享脱敏规则处理，输出流额外使用跨分片 PEM 状态机。
 // raw shell 入场后的输入不再经过逐行门禁，录制是事后审计材料而非安全边界。
@@ -93,9 +94,16 @@ func shellRecordNamePart(s string) string {
 // Windows 上 Go 的 Chmod 只切换只读属性，不设置或校验 DACL，文件继承目标目录 ACL，
 // 因此 Windows 下的保护依赖部署目录权限。CreateTemp 的 O_EXCL 语义避免覆盖旧录制。
 func newShellRecorder(dir, agentID, sessionID string) (*shellRecorder, error) {
+	return newShellRecorderMode(dir, agentID, sessionID, shellRecordMode)
+}
+
+func newShellRecorderMode(dir, agentID, sessionID, mode string) (*shellRecorder, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return nil, errors.New("empty shell recording directory")
+	}
+	if mode == "" {
+		mode = shellRecordMode
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create recording directory: %w", err)
@@ -123,7 +131,7 @@ func newShellRecorder(dir, agentID, sessionID string) (*shellRecorder, error) {
 		return nil, fmt.Errorf("set recording permissions: %w", err)
 	}
 	rec := &shellRecorder{f: f, path: f.Name(), session: sessionID, agent: agentID}
-	if err := rec.write(shellRecordEvent{Event: "session_start", Mode: shellRecordMode}); err != nil {
+	if err := rec.write(shellRecordEvent{Event: "session_start", Mode: mode}); err != nil {
 		_ = f.Close()
 		_ = os.Remove(f.Name())
 		return nil, fmt.Errorf("write recording start: %w", err)
