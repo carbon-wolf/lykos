@@ -171,3 +171,19 @@ func TestHubAuditWriteFailureObservable(t *testing.T) {
 		t.Fatalf("hub audit write failure not observable: %q", buf.String())
 	}
 }
+
+func TestFieldR0cHubAuditFailure(t *testing.T) {
+	const marker = "R0cFakeOnly7Jq9Z"
+	blocker := filepath.Join(t.TempDir(), "token="+marker)
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var warnings bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&warnings)
+	defer log.SetOutput(old)
+	newHubAuditLogger(filepath.Join(blocker, "events.jsonl")).Log(hubAuditEntry{Event: "cmd_dispatch"})
+	if !strings.Contains(warnings.String(), "audit log") || strings.Contains(warnings.String(), marker) {
+		t.Fatal("missing or unredacted hub audit failure warning")
+	}
+}

@@ -80,7 +80,7 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	e.Reason = redactAuditField(e.Reason)
 	b, err := json.Marshal(e)
 	if err != nil {
-		log.Printf("audit log encode error: %v", err)
+		log.Printf("audit log encode error: %s", wa.RedactSecretPatterns(err.Error()))
 		return
 	}
 	b = append(b, '\n')
@@ -89,13 +89,13 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 	defer l.mu.Unlock()
 	if dir := filepath.Dir(l.path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
-			log.Printf("audit log directory error: %v", err)
+			log.Printf("audit log directory error: %s", wa.RedactSecretPatterns(err.Error()))
 			return
 		}
 	}
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		log.Printf("audit log open error: %v", err)
+		log.Printf("audit log open error: %s", wa.RedactSecretPatterns(err.Error()))
 		return
 	}
 	n, err := f.Write(b)
@@ -103,10 +103,10 @@ func (l *hubAuditLogger) Log(e hubAuditEntry) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		log.Printf("audit log write error: %v", err)
+		log.Printf("audit log write error: %s", wa.RedactSecretPatterns(err.Error()))
 	}
 	if err := f.Close(); err != nil {
-		log.Printf("audit log close error: %v", err)
+		log.Printf("audit log close error: %s", wa.RedactSecretPatterns(err.Error()))
 	}
 }
 

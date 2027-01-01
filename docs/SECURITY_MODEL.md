@@ -120,6 +120,8 @@ REPL 原始交互 Shell 是显式标为不安全的有状态入口，**不纳入
 
 ## 审计与脱敏
 
+录制文件名中的节点标识、录制事件中的节点和会话标识、控制端及 Hub 审计写入失败时的诊断均使用共享脱敏规则。路由仍使用原始标识。脱敏只识别已知模式，业务文件、成功命令的标准输出及显式生成的配置仍可能含有敏感内容。请保护配置、临时目录及录制目录的访问权限。异常退出后检查残留文件。
+
 - `common/redact.go` 是唯一脱敏规则与共享样本源，`lyko`、`lykohub`、错误 JSON/stderr、门禁提示与会话录制统一调用；覆盖完整/未闭合/多段 PEM 私钥块（含跨输出 chunk 的有界行缓冲）、Authorization/Proxy-Authorization Basic、URL userinfo（含多个 `@`）、shell 转义单引号及带引号/空格口令、常见 token，以及 `mysql`/`sshpass`/`docker login`/`redis-cli`/`sqlcmd`/`net user` 等口令模式。撤销按操作类型构造展示副本：纯 hex 目标只显示前 8 位+省略；混合目标（hex+额外文本、`0x` 前缀、label 内嵌 hex）在共享脱敏后遮盖所有至少 32 位的连续 hex 段，保留 label 文本。实际 `revoke` 请求保留精确原文用于匹配；错误 JSON/stderr、门禁展示与成功/无匹配/拒绝输出只用展示副本；`lykohub` 审计对 `revoke` Action 与摘要独立执行同规则保护，不依赖客户端预处理，非 revoke 的文件 SHA/业务字段不变。错误输出只处理展示副本，不修改门禁实际评估或发送内容；`lyko.v1` 普通成功 JSON 字段保持字节级不变。
 - `lyko` 在 `~/.lykos/audit.jsonl`（可通过 `--audit-log` / `LYKO_AUDIT_LOG` 配置，`off` 关闭）记录门禁决策与操作结果（含 REPL Shell 的 `source=repl-shell` 生命周期与逐行 raw 下发记录及关联的会话录制路径）；所有日志字符串字段写入前脱敏，编码/目录/打开/写/短写/关闭失败均写 stderr 告警。会话录制在落盘前使用同一流式脱敏器处理 `Data`/`Error`，只能覆盖已知模式，仍需通过目录/文件权限和存储位置保护。
 - 持久化交互历史不记录 raw shell 输入、被共享脱敏规则改写的普通敏感行或含至少 32 位连续 hex 的命令行；撤销命令的敏感判断大小写不敏感，覆盖 `Revoke`/`REVOKE`、`revoke="<hex>"`、`revoke=<hex>`、`revoke = <hex>`、`0x` 前缀与 label 内嵌形式。加载历史时不改写旧文件，只过滤敏感/raw 项以免 Ctrl-R 回放泄漏。既有 1000 行上限的轮转在超限时会重写历史文件并只保留最近 1000 条原始行，窗口内旧敏感行仍留在磁盘但不会进入内存历史/Ctrl-R。正常命令历史、重载和 Ctrl-R 仍可用。

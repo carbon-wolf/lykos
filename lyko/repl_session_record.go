@@ -112,7 +112,7 @@ func newShellRecorder(dir, agentID, sessionID string) (*shellRecorder, error) {
 			return nil, fmt.Errorf("recording directory %q is accessible to group/other (mode %04o); require 0700", dir, fi.Mode().Perm())
 		}
 	}
-	prefix := fmt.Sprintf("shell-%s-%s-", shellRecordNamePart(agentID), time.Now().UTC().Format("20060102T150405Z"))
+	prefix := fmt.Sprintf("shell-%s-%s-", shellRecordNamePart(redactSecretPatterns(agentID)), time.Now().UTC().Format("20060102T150405Z"))
 	f, err := os.CreateTemp(dir, prefix+"*.jsonl")
 	if err != nil {
 		return nil, fmt.Errorf("create recording file: %w", err)
@@ -157,8 +157,9 @@ func (rec *shellRecorder) emitLocked(ev shellRecordEvent) error {
 	if ev.TS == "" {
 		ev.TS = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	ev.Session = rec.session
-	ev.Agent = rec.agent
+	// Keep original IDs for routing, redact only the persistent copy.
+	ev.Session = redactSecretPatterns(rec.session)
+	ev.Agent = redactSecretPatterns(rec.agent)
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return err

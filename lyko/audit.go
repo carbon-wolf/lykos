@@ -84,7 +84,7 @@ func (l *clientAuditLogger) warnf(format string, args ...any) {
 	if w == nil {
 		w = os.Stderr
 	}
-	fmt.Fprintf(w, "lyko: warning: audit log: "+format+"\n", args...)
+	fmt.Fprintln(w, "lyko: warning: audit log:", redactSecretPatterns(fmt.Sprintf(format, args...)))
 }
 
 // Log writes one redacted JSONL record. Every string field except TS is passed
