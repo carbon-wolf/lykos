@@ -143,6 +143,7 @@ type routeEntry struct {
 	stream      streamClass // kindStream 的方向/成帧子类型
 	uploadEnded bool        // 上传流已转发控制端 fend，仍在等待节点终态
 	pfListen    bool
+	shellPeer   *peer  // original node connection, never a replacement with the same ID
 	parent      string // kindChild：父路由 internalID
 	agentChild  string // kindChild：节点侧子连接 ID
 	seq         uint64
@@ -207,14 +208,14 @@ type hub struct {
 	openConns          map[*websocket.Conn]struct{}
 }
 
-// pendingPfReset 是待发送给节点的 pf 控制通知（rconn 拒绝复位 / 父监听 rstop），
+// pendingPfReset 是待发送给节点的 清理通知（pf 复位 / 父监听 rstop / shell_stop），
 // 锁外发送，避免在路由锁内编码/入队。
 type pendingPfReset struct {
 	agent *peer
 	msg   *wa.Msg
 }
 
-// queuePFNotifyLocked 在持锁时把一条发给节点的 pf 控制通知入队（调用方需持有 h.mu）。
+// queuePFNotifyLocked 在持锁时把一条发给节点的清理通知入队（调用方需持有 h.mu）。
 func (h *hub) queuePFNotifyLocked(e *routeEntry, msg *wa.Msg) {
 	if e == nil || msg == nil {
 		return
@@ -227,7 +228,7 @@ func (h *hub) queuePFNotifyLocked(e *routeEntry, msg *wa.Msg) {
 	h.hasPfResets.Store(true)
 }
 
-// flushPfResets 把已释放的 pf 路由通知分批发给对应节点（每次最多 pfNotifyBatchSize 条）。
+// flushPfResets 把已释放的路由清理通知分批发给对应节点（每次最多 pfNotifyBatchSize 条）。
 // 无待发项时只读一个原子标志，不抢全局路由锁（热路径 fchunk 等不增加锁开销）。
 func (h *hub) flushPfResets() {
 	if !h.hasPfResets.Load() {
@@ -406,6 +407,10 @@ func (h *hub) removeRouteLocked(key routeKey) {
 	// 反向监听父路由被隐式移除（TTL/配额淘汰/控制端断线/子连接异常）时，同样通知节点
 	// 关闭监听 socket（显式 pf rstop 已转发给节点，finishCtrlMsgLocked 会先清掉 pfListen
 	// 以避免重复通知）。
+	if e.kind == kindShell && e.shellPeer != nil && h.agents[e.agentID] == e.shellPeer {
+		h.queuePFNotifyLocked(e, &wa.Msg{T: "shell_stop", ID: e.wireID()})
+		e.shellPeer = nil
+	}
 	if e.kind == kindPF && e.pfListen {
 		h.queuePFNotifyLocked(e, &wa.Msg{T: "pf", ID: e.wireID(), Cmd: "rstop"})
 	}
@@ -514,15 +519,16 @@ func (h *hub) resolveVinClientIDLocked(p *peer, agentID string) (string, error) 
 // （节点快速回包能按升级后的类型正确判定终态），同时记录旧值以便发送失败时回滚；
 // 新 vnc start 释放旧 VNC 路由的破坏性副作用仍延迟到发送成功后执行。
 type routeClaim struct {
-	entry        *routeEntry
-	created      bool
-	reused       bool
-	prevKind     routeKind
-	prevStream   streamClass
-	prevEnded    bool
-	prevPfListen bool
-	prevExpires  time.Time
-	dropOldVNC   bool
+	entry         *routeEntry
+	created       bool
+	reused        bool
+	prevKind      routeKind
+	prevStream    streamClass
+	prevEnded     bool
+	prevPfListen  bool
+	prevExpires   time.Time
+	prevShellPeer *peer
+	dropOldVNC    bool
 }
 
 // claimLocked 由 hub 为控制端请求分配/复用内部操作 ID（调用方需持有 h.mu）。
@@ -563,7 +569,7 @@ func (h *hub) claimLocked(p *peer, m *wa.Msg, clientID string) (*routeClaim, err
 			c := &routeClaim{
 				entry: e, reused: true,
 				prevKind: e.kind, prevStream: e.stream, prevEnded: e.uploadEnded,
-				prevPfListen: e.pfListen, prevExpires: e.expires,
+				prevPfListen: e.pfListen, prevExpires: e.expires, prevShellPeer: e.shellPeer,
 			}
 			if needKind {
 				if e.kind != expectedKind {
@@ -728,6 +734,7 @@ func (h *hub) finishCtrlMsgLocked(e *routeEntry, m *wa.Msg) {
 	remove := false
 	switch m.T {
 	case "shell_stop":
+		e.shellPeer = nil // already delivered
 		remove = e.kind == kindShell
 	case "vnc":
 		remove = m.Cmd == "stop" && e.kind == kindVNC
@@ -761,6 +768,7 @@ func (h *hub) finishAgentMsg(e *routeEntry, m *wa.Msg) {
 	remove := false
 	switch m.T {
 	case "shell_exit":
+		e.shellPeer = nil // terminal receipt
 		remove = e.kind == kindShell
 	case "exit":
 		// 上传/下载流等待的是 fend/err 终态，不能被 exit 提前释放。
@@ -832,6 +840,9 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 	out := *m
 	out.ID = e.wireID()
 	entryKey := e.key
+	if m.T == "shell_start" {
+		e.shellPeer = tgt
+	}
 	h.mu.Unlock()
 
 	var relayTicketCtrl string
@@ -849,6 +860,7 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 		h.mu.Lock()
 		if h.routes[entryKey] == e {
 			if c.created {
+				e.shellPeer = nil // start was not enqueued
 				h.removeRouteLocked(entryKey)
 			} else if c.reused {
 				e.kind = c.prevKind
@@ -856,6 +868,7 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 				e.uploadEnded = c.prevEnded
 				e.pfListen = c.prevPfListen
 				e.expires = c.prevExpires
+				e.shellPeer = c.prevShellPeer
 			}
 		}
 		h.mu.Unlock()
