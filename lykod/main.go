@@ -360,6 +360,7 @@ type upload struct {
 type agent struct {
 	conn      *websocket.Conn
 	mu        sync.Mutex
+	consoles  map[string]*winConsole
 	shells    map[string]*exec.Cmd
 	shellIn   map[string]io.WriteCloser
 	execs     map[string]*exec.Cmd
@@ -541,8 +542,18 @@ func (a *agent) handle(m *wa.Msg) {
 		a.doJobKill(m)
 	// 交互式 shell
 	case "shell_start":
-		a.startShell(m.ID)
+		switch m.State {
+		case "pty":
+			a.startConsole(m.ID, m.D)
+		case "":
+			a.startShell(m.ID)
+		default:
+			a.sendErr(m.ID, "unknown terminal mode")
+		}
 	case "sin":
+		if a.consoleInput(m) {
+			return
+		}
 		a.mu.Lock()
 		w := a.shellIn[m.ID]
 		a.mu.Unlock()
@@ -554,7 +565,9 @@ func (a *agent) handle(m *wa.Msg) {
 			_, _ = io.WriteString(w, line)
 		}
 	case "shell_stop":
-		a.stopShell(m.ID)
+		if !a.stopConsole(m.ID) {
+			a.stopShell(m.ID)
+		}
 	// 文件
 	case "get":
 		a.doGet(m)
@@ -735,6 +748,8 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 		a.hiQ, a.loQ, a.wDone = nil, nil, nil
 		execs := a.execs
 		shells := a.shells
+		consoles := a.consoles
+		a.consoles = nil
 		a.execs = map[string]*exec.Cmd{}
 		a.shells = map[string]*exec.Cmd{}
 		a.shellIn = map[string]io.WriteCloser{}
@@ -744,6 +759,12 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 		a.mu.Unlock()
 		// 断线后关闭全部上传句柄/解包管道并删除暂存文件，避免句柄、临时文件与协程残留。
 		a.cleanupUploadsOnDisconnect()
+		for _, p := range consoles {
+			p.stop()
+		}
+		for _, p := range consoles {
+			<-p.done
+		}
 		// 断线后清掉残留的子进程树与 vnc 会话/端口转发，避免孤儿进程与残留监听堆积。
 		// killTree（taskkill /F /T /PID）会连同子进程一起清理；只杀直接进程会留下
 		// 继续占用 stdout/stderr 管道的孙进程，导致 exec/shell 的读取协程与等待协程泄漏。
@@ -758,7 +779,7 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 	}()
 	st := tokenState()
 	a.send(&wa.Msg{
-		T: "hello", ID: a.id, Host: a.host, User: os.Getenv("USERNAME"), Arch: "amd64", Ver: agentVer,
+		T: "hello", ID: a.id, Host: a.host, User: os.Getenv("USERNAME"), Arch: "amd64", Ver: a.terminalVersion(),
 		OK: st.Elevated, Integrity: st.Integrity, AdminGroup: st.AdminGroup, ElevType: st.ElevType,
 	})
 	for {

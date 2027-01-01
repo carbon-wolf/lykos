@@ -26,6 +26,9 @@ func TestAgentSupportsPTY(t *testing.T) {
 		{"litenode/0.5.0.1", false},
 		{"litenode/", false},
 		{"lykod/0.5.0", false},
+		{"3.0", false},
+		{"3.0+conpty", true},
+		{"3.0+conpty-unknown", false},
 		{"0.5.0", false},
 		{"", false},
 	}

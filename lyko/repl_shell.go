@@ -236,7 +236,7 @@ func (r *replState) cmdRawShell(rest string) {
 			return
 		}
 		if a == nil || !agentSupportsPTY(a) {
-			fmt.Fprintln(console, "[shell] 目标节点未声明 PTY 支持（需要 litenode/0.5.0+）；可改用 shell --unsafe --line")
+			fmt.Fprintln(console, "[shell] 目标节点未声明 PTY 支持（需支持 ConPTY 的 lykod 或 litenode/0.5.0+）；可改用 shell --unsafe --line")
 			return
 		}
 		usePTY = true

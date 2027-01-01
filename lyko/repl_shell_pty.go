@@ -19,13 +19,15 @@ import (
 const ptyDetachByte = 0x1d
 
 // agentSupportsPTY reports whether the target advertises litenode's PTY shell
-// protocol. Only litenode 0.5.0+ speaks it; lykod's Windows cmd.exe shell is
-// still line-based.
+// protocol. Older Windows nodes never interpret PTY input as raw bytes.
 func agentSupportsPTY(a *wa.AgentInfo) bool {
 	if a == nil {
 		return false
 	}
 	v := a.Ver
+	if v == wa.WindowsPTYVersion {
+		return true
+	}
 	if !strings.HasPrefix(v, "litenode/") {
 		return false
 	}
