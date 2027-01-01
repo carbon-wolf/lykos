@@ -15,15 +15,37 @@ import (
 
 // 目录同步/删除的控制端执行路径（F4）。测试可替换以下钩子做故障注入。
 var (
-	syncFetchRemoteManifest = func(c *ctl, agentID, remoteDir string, timeout time.Duration) ([]manifestEntry, error) {
-		return c.fetchRemoteManifest(agentID, remoteDir, timeout)
-	}
-	syncScanLocalTree = scanLocalTree
-	syncDownloadFile  = func(c *ctl, agentID, remote, local string, exp *fileExpectation, rate int, timeout time.Duration, opts xferOpts) (*fileOut, int) {
-		return c.getJSONWithExpectation(agentID, remote, local, 0, rate, timeout, opts, exp)
-	}
-	syncRemoveFile = os.Remove
+	syncFetchRemoteManifest func(c *ctl, agentID, remoteDir string, timeout time.Duration) ([]manifestEntry, error)
+	syncScanLocalTree       = scanLocalTree
+	syncDownloadFile        func(c *ctl, agentID, remote, local string, exp *fileExpectation, rate int, timeout time.Duration, opts xferOpts) (*fileOut, int)
+	syncRemoveFile          = os.Remove
+	syncCheckDeleteFile     = syncCurrentLocalFile
 )
+
+// syncManifestWithin keeps the legacy test seam while production calls share
+// the enclosing sync-delete operation's absolute budget.
+func syncManifestWithin(c *ctl, agentID, remoteDir string, timeout time.Duration, budget waitBudget) ([]manifestEntry, error) {
+	if !budget.valid() || budget.expired() {
+		return nil, errTimeout
+	}
+	if syncFetchRemoteManifest == nil {
+		return c.fetchRemoteManifestWithin(agentID, remoteDir, budget)
+	}
+	return syncFetchRemoteManifest(c, agentID, remoteDir, treeLegacyTimeout(budget, timeout))
+}
+
+// syncDownloadWithin is the proxy-safe wrapper for the existing fake-downloader
+// tests. Default production code uses the caller's exact budget and never
+// starts a new request after expiry.
+func syncDownloadWithin(c *ctl, agentID, remote, local string, exp *fileExpectation, rate int, timeout time.Duration, opts xferOpts, budget waitBudget) (*fileOut, int) {
+	if !budget.valid() || budget.expired() {
+		return &fileOut{Agent: agentID, Remote: remote, Local: local, Error: errTimeout.Error()}, exitTimeout
+	}
+	if syncDownloadFile == nil {
+		return c.getJSONWithExpectationWithin(agentID, remote, local, 0, rate, timeout, opts, exp, budget)
+	}
+	return syncDownloadFile(c, agentID, remote, local, exp, rate, treeLegacyTimeout(budget, timeout), opts)
+}
 
 // scanLocalTree 完整扫描本地根目录：任何遍历/stat/hash 错误都终止（不跳过）；
 // 拒绝符号链接/重解析点与非常规文件；输出按路径排序，文件带 sha256 与纳秒 mtime。
@@ -90,10 +112,16 @@ func scanLocalTree(root string) ([]manifestEntry, error) {
 
 // fetchRemoteManifest 读取完整递归清单（必须有节点完整性证明），并对每个远端
 // 文件执行 stat+hash 核对：长度/mtime 与清单一致且 SHA256 非空，否则拒绝计划。
-func (c *ctl) fetchRemoteManifest(agentID, remoteDir string, timeout time.Duration) ([]manifestEntry, error) {
+func (c *ctl) fetchRemoteManifestWithin(agentID, remoteDir string, budget waitBudget) ([]manifestEntry, error) {
+	if !budget.valid() || budget.expired() {
+		return nil, errTimeout
+	}
 	root := cleanRemoteRoot(remoteDir)
-	lr, code := c.listDir(agentID, remoteDir, true, timeout)
+	lr, code := c.listDirWithin(agentID, remoteDir, true, budget)
 	if code != exitOK {
+		if budget.expired() {
+			return nil, fmt.Errorf("list remote %q: %w", root, errTimeout)
+		}
 		return nil, fmt.Errorf("list remote %q: %s", root, lr.Error)
 	}
 	entries, err := manifestEntriesFromListing(lr, true)
@@ -104,10 +132,19 @@ func (c *ctl) fetchRemoteManifest(agentID, remoteDir string, timeout time.Durati
 		if entries[i].Dir {
 			continue
 		}
+		if budget.expired() {
+			return nil, errTimeout
+		}
 		rp := joinRemote(root, entries[i].Path)
-		st, sc := c.statPath(agentID, rp, true, timeout)
+		st, sc := c.statWithin(agentID, rp, true, budget.capped(30*time.Second))
 		if sc != exitOK {
+			if budget.expired() {
+				return nil, fmt.Errorf("stat remote %q: %w", rp, errTimeout)
+			}
 			return nil, fmt.Errorf("stat remote %q: %s", rp, st.Error)
+		}
+		if budget.expired() {
+			return nil, errTimeout
 		}
 		if st.Dir {
 			return nil, fmt.Errorf("remote %q changed type during planning (file became directory)", rp)
@@ -137,7 +174,7 @@ func (c *ctl) planSyncDelete(agentID, remoteDir, localDir string, timeout time.D
 		return nil, rerr
 	}
 	root := cleanRemoteRoot(remoteDir)
-	remote, ferr := syncFetchRemoteManifest(c, agentID, root, timeout)
+	remote, ferr := syncManifestWithin(c, agentID, root, timeout, c.budgetFrom(timeout, true))
 	if ferr != nil {
 		return nil, ferr
 	}
@@ -477,6 +514,12 @@ func auditSyncDeletePlan(source string, plan *syncPlan, agentID, decision string
 // 精确计数。任何下载失败、保留文件缺失/变化、远端变化、清单不完整或批准失效时
 // 首次 remove 调用为 0。
 func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, timeout time.Duration, opts xferOpts) (*treeOut, int) {
+	return c.getTreeSyncDeleteWithin(agentID, remoteDir, localDir, rate, timeout, opts, c.budgetFrom(timeout, true))
+}
+
+// getTreeSyncDeleteWithin shares one absolute budget across downloads, the
+// pre-delete remote recheck, local retain verification and every remove.
+func (c *ctl) getTreeSyncDeleteWithin(agentID, remoteDir, localDir string, rate int, timeout time.Duration, opts xferOpts, budget waitBudget) (*treeOut, int) {
 	start := time.Now()
 	res := &treeOut{Agent: agentID, Remote: remoteDir, Local: localDir}
 	plan := opts.DeletePlan
@@ -525,6 +568,14 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 		auditSyncDeletePlan(opts.AuditSource, plan, agentID, decision, false, code, msg, time.Since(start))
 		return res, code
 	}
+	if blocked, timedOut := treeDispatchBlocked(c, budget); blocked {
+		abortAllDeletes()
+		if timedOut {
+			res.TimedOut = true
+			return fail("sync delete timeout before dispatch: wait budget exhausted; no files were downloaded or deleted", exitTimeout, syncAuditDecisionAborted)
+		}
+		return fail("connection closed before sync delete dispatch; no files were downloaded or deleted", exitNoAgent, syncAuditDecisionAborted)
+	}
 
 	// 1) 下载阶段：每项按计划期望长度+摘要校验，任何失败都不进入删除阶段。
 	if len(downloads) > 0 {
@@ -556,18 +607,32 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		dlCode := exitFailed
+		blockDownload := func(path string) bool {
+			blocked, timedOut := treeDispatchBlocked(c, budget)
+			if !blocked {
+				return false
+			}
+			mu.Lock()
+			if timedOut {
+				res.Errors = append(res.Errors, path+": wait budget exhausted before download; request not sent")
+				if dlCode == exitFailed || dlCode == exitOK {
+					dlCode = exitTimeout
+				}
+			} else {
+				res.Errors = append(res.Errors, path+": cancelled before download")
+				if dlCode == exitFailed || dlCode == exitOK {
+					dlCode = exitNoAgent
+				}
+			}
+			mu.Unlock()
+			return true
+		}
 		for i := 0; i < nw; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for it := range work {
-					if syncCancelled(c) {
-						mu.Lock()
-						res.Errors = append(res.Errors, it.Path+": cancelled before download")
-						if dlCode == exitFailed || dlCode == exitOK {
-							dlCode = exitNoAgent
-						}
-						mu.Unlock()
+					if blockDownload(it.Path) {
 						continue
 					}
 					if lerr := ensureLocalSafeNoSymlinks(localRoot, it.Local); lerr != nil {
@@ -582,6 +647,9 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 						mu.Unlock()
 						continue
 					}
+					if blockDownload(it.Path) {
+						continue
+					}
 					if merr := os.MkdirAll(filepath.Dir(it.Local), 0755); merr != nil {
 						mu.Lock()
 						res.Errors = append(res.Errors, it.Path+": create local parent: "+merr.Error())
@@ -593,7 +661,7 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 						CheckBase: true, BaseExists: it.BaseExists, BaseSize: it.BaseSize,
 						BaseMTime: it.BaseMTime, BaseSHA256: it.BaseSHA256,
 					}
-					r, rcode := syncDownloadFile(c, agentID, it.Remote, it.Local, exp, rate, timeout, workerOpts)
+					r, rcode := syncDownloadWithin(c, agentID, it.Remote, it.Local, exp, rate, timeout, workerOpts, budget)
 					mu.Lock()
 					if r != nil && r.OK {
 						if r.Size != it.Size || !strings.EqualFold(r.SHA256, it.SHA256) {
@@ -629,9 +697,19 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 			if dlCode == exitNoAgent || dlCode == exitTimeout {
 				code = dlCode
 			}
+			if budget.expired() || code == exitTimeout {
+				code = exitTimeout
+				res.TimedOut = true
+			}
 			msg := fmt.Sprintf("download phase failed; %d planned delete(s) not performed", len(deletes))
 			return fail(msg, code, syncAuditDecisionAborted)
 		}
+	}
+
+	if budget.expired() {
+		abortAllDeletes()
+		res.TimedOut = true
+		return fail("sync delete timeout before deletion barrier; all planned deletions were aborted", exitTimeout, syncAuditDecisionAborted)
 	}
 
 	// 2a) 下载期间连接代次/目标 epoch 可能变化：首次删除前重新核对批准对象
@@ -646,10 +724,19 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 	}
 
 	// 2b) 复查远端清单：必须仍可完整校验且与批准计划的远端快照完全一致。
-	freshRemote, ferr := syncFetchRemoteManifest(c, agentID, cleanRemoteRoot(remoteDir), timeout)
+	freshRemote, ferr := syncManifestWithin(c, agentID, cleanRemoteRoot(remoteDir), timeout, budget)
 	if ferr != nil {
 		abortAllDeletes()
+		if budget.expired() || errors.Is(ferr, errTimeout) {
+			res.TimedOut = true
+			return fail("remote recheck timed out; deletions aborted (re-plan and re-approve): "+ferr.Error(), exitTimeout, syncAuditDecisionAborted)
+		}
 		return fail("remote recheck failed; deletions aborted (re-plan and re-approve): "+ferr.Error(), exitFailed, syncAuditDecisionAborted)
+	}
+	if budget.expired() {
+		abortAllDeletes()
+		res.TimedOut = true
+		return fail("sync delete timeout after remote recheck; all planned deletions were aborted", exitTimeout, syncAuditDecisionAborted)
 	}
 	if remoteManifestDigest(freshRemote) != plan.RemoteSnapshot {
 		abortAllDeletes()
@@ -664,16 +751,32 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 	// download 项都必须仍然存在、是常规文件、且大小/摘要与批准计划一致。任何缺失、
 	// 变化或无法核对都整批放弃删除（首次 remove 调用为 0）并要求重新规划。
 	for _, it := range keeps {
+		if budget.expired() {
+			abortAllDeletes()
+			res.TimedOut = true
+			return fail("sync delete timeout during retained-file verification; all planned deletions were aborted", exitTimeout, syncAuditDecisionAborted)
+		}
 		if verr := verifyRetainedLocalFile(localRoot, it); verr != nil {
 			abortAllDeletes()
 			return fail(fmt.Sprintf("retained skipped file %q changed since the approved plan; deletions aborted (re-plan and re-approve): %v", it.Path, verr), exitFailed, syncAuditDecisionAborted)
 		}
 	}
 	for _, it := range downloads {
+		if budget.expired() {
+			abortAllDeletes()
+			res.TimedOut = true
+			return fail("sync delete timeout during downloaded-file verification; all planned deletions were aborted", exitTimeout, syncAuditDecisionAborted)
+		}
 		if verr := verifyRetainedLocalFile(localRoot, it); verr != nil {
 			abortAllDeletes()
 			return fail(fmt.Sprintf("downloaded file %q does not match the approved plan after download; deletions aborted (re-plan and re-approve): %v", it.Path, verr), exitFailed, syncAuditDecisionAborted)
 		}
+	}
+
+	if budget.expired() {
+		abortAllDeletes()
+		res.TimedOut = true
+		return fail("sync delete timeout before first removal; all planned deletions were aborted", exitTimeout, syncAuditDecisionAborted)
 	}
 
 	// 3) 删除阶段：仅计划项，逐项复核父链/当前基线与取消状态；任一项失败、取消或
@@ -681,21 +784,32 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 	hadErr := false
 	for i, it := range deletes {
 		remaining := len(deletes) - i
-		if syncCancelled(c) {
-			res.DeleteNotDone += remaining
-			res.DeleteStoppedAt = it.Path
-			res.Errors = append(res.Errors, fmt.Sprintf("cancelled/connection closed before deleting %q; %d remaining planned deletion(s) were not attempted", it.Path, remaining))
+		// Hashing may outlive the approved connection or target selection.
+		canRemove := func() bool {
+			if blocked, timedOut := treeDispatchBlocked(c, budget); blocked {
+				res.DeleteNotDone += remaining
+				res.DeleteStoppedAt = it.Path
+				if timedOut {
+					res.TimedOut = true
+					res.Errors = append(res.Errors, fmt.Sprintf("wait budget exhausted before deleting %q; %d remaining planned deletion(s) were not attempted", it.Path, remaining))
+				} else {
+					res.Errors = append(res.Errors, fmt.Sprintf("cancelled/connection closed before deleting %q; %d remaining planned deletion(s) were not attempted", it.Path, remaining))
+				}
+				return false
+			}
+			if gerr := syncPlanBindingError(c, plan); gerr != nil {
+				res.DeleteNotDone += remaining
+				res.DeleteStoppedAt = it.Path
+				res.Errors = append(res.Errors, fmt.Sprintf("approved plan binding invalid before deleting %q; %d remaining planned deletion(s) were not attempted: %v", it.Path, remaining, gerr))
+				return false
+			}
+			return true
+		}
+		if !canRemove() {
 			hadErr = true
 			break
 		}
-		if gerr := syncPlanBindingError(c, plan); gerr != nil {
-			res.DeleteNotDone += remaining
-			res.DeleteStoppedAt = it.Path
-			res.Errors = append(res.Errors, fmt.Sprintf("approved plan binding invalid before deleting %q; %d remaining planned deletion(s) were not attempted: %v", it.Path, remaining, gerr))
-			hadErr = true
-			break
-		}
-		cur, cerr := syncCurrentLocalFile(localRoot, it)
+		cur, cerr := syncCheckDeleteFile(localRoot, it)
 		if cerr != nil {
 			res.DeleteNotDone++
 			if os.IsNotExist(cerr) {
@@ -715,6 +829,10 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 			hadErr = true
 			break
 		}
+		if !canRemove() {
+			hadErr = true
+			break
+		}
 		if rerr := syncRemoveFile(it.Local); rerr != nil {
 			res.DeleteFailed++
 			res.DeleteNotDone += len(deletes) - i - 1
@@ -730,7 +848,11 @@ func (c *ctl) getTreeSyncDelete(agentID, remoteDir, localDir string, rate int, t
 		if res.DeleteStoppedAt != "" {
 			msg += fmt.Sprintf("; stopped at %q (remaining planned deletion(s) not attempted)", res.DeleteStoppedAt)
 		}
-		return fail(msg, exitFailed, syncAuditDecisionPartial)
+		code := exitFailed
+		if res.TimedOut {
+			code = exitTimeout
+		}
+		return fail(msg, code, syncAuditDecisionPartial)
 	}
 	res.OK = true
 	auditSyncDeletePlan(opts.AuditSource, plan, agentID, syncAuditDecisionApplied, true, exitOK, "", time.Since(start))

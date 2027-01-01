@@ -31,6 +31,17 @@ var (
 	}
 	tarRemoveAll  = os.RemoveAll
 	tarRenameFile = os.Rename
+	// errTarBudgetBeforeCommit stops a multi-file tar commit before the next
+	// target is touched. It is distinct from a per-file commit failure so
+	// partial counts can report "not attempted" instead of "failed".
+	errTarBudgetBeforeCommit = errors.New("wait budget exhausted before next tar file commit")
+	tarCommitStageBudget     = func(stage, root string, budget waitBudget) (int, int64, error) {
+		var stop func() bool
+		if budget.valid() {
+			stop = func() bool { return tarBudgetStop(budget) }
+		}
+		return tarCommitStageWithStop(stage, root, tarFileCommitOps(), stop)
+	}
 )
 
 // safeJoinLocal 把 tar 内路径规范化后安全拼到 root 下：拒绝绝对路径、盘符/冒号、
@@ -303,6 +314,14 @@ func tarCommitStageWithOps(stage, root string, ops wa.FileCommitOps) error {
 // later file fails (partial commits are kept and never rolled back), so callers
 // can report exact partial completion without claiming success.
 func tarCommitStageWithOpsResult(stage, root string, ops wa.FileCommitOps) (int, int64, error) {
+	return tarCommitStageWithStop(stage, root, ops, nil)
+}
+
+// tarCommitStageWithStop is the shared commit loop. When stop becomes true
+// before the next directory/file mutation, it returns committed counts plus
+// errTarBudgetBeforeCommit without touching that entry. Existing callers pass
+// a nil stop and keep the original behavior.
+func tarCommitStageWithStop(stage, root string, ops wa.FileCommitOps, stop func() bool) (int, int64, error) {
 	ops = wa.NewFileCommitter(ops).Ops
 	committed, committedBytes := 0, int64(0)
 	fail := func(err error) (int, int64, error) { return committed, committedBytes, err }
@@ -397,6 +416,9 @@ func tarCommitStageWithOpsResult(stage, root string, ops wa.FileCommitOps) (int,
 	// Create directories first (fails before any file commit if a dir path conflicts).
 	for _, it := range items {
 		if it.dir {
+			if stop != nil && stop() {
+				return fail(errTarBudgetBeforeCommit)
+			}
 			if err := ops.MkdirAll(it.dst, 0o755); err != nil {
 				return fail(err)
 			}
@@ -416,6 +438,9 @@ func tarCommitStageWithOpsResult(stage, root string, ops wa.FileCommitOps) (int,
 	for _, it := range items {
 		if it.dir {
 			continue
+		}
+		if stop != nil && stop() {
+			return fail(errTarBudgetBeforeCommit)
 		}
 		if err := ops.MkdirAll(filepath.Dir(it.dst), 0o755); err != nil {
 			return fail(err)
@@ -635,6 +660,14 @@ func runTarGetImpl(id string, ch <-chan wa.Msg, doneCh <-chan struct{}, sub *req
 				return fail("close tar temp: "+cerr.Error(), exitFailed)
 			}
 			closed = true
+			if sub != nil && tarBudgetStop(budget) {
+				partial := &treeOut{
+					Local: localRoot, Remote: remoteDir, Mode: mode, OK: false,
+					TimedOut: true,
+					Error:    "tar extract timeout: wait budget exhausted; no files were committed",
+				}
+				return partial, errors.New(partial.Error), exitTimeout
+			}
 			parent := filepath.Dir(localRoot)
 			if merr := os.MkdirAll(parent, 0o755); merr != nil {
 				return fail("create local target parent: "+merr.Error(), exitFailed)
@@ -648,23 +681,36 @@ func runTarGetImpl(id string, ch <-chan wa.Msg, doneCh <-chan struct{}, sub *req
 			if eerr != nil {
 				return fail("tar extract: "+eerr.Error(), exitFailed)
 			}
-			committed, committedBytes, cerr := tarCommitStage(stage, localRoot)
+			committed, committedBytes, cerr := tarCommitStageBudget(stage, localRoot, budget)
 			if cerr != nil {
 				// The archive was fully validated and staged, but per-file commit
 				// stopped at the first failure. Report exact partial completion
 				// (never OK=true); later files were not attempted.
 				msg := "tar commit: " + cerr.Error()
+				beforeNext := errors.Is(cerr, errTarBudgetBeforeCommit)
 				notDone := files - committed - 1
+				if beforeNext {
+					notDone = files - committed
+				}
 				if notDone < 0 {
 					notDone = 0
 				}
+				failed := 1
+				if beforeNext {
+					failed = 0
+				}
+				timedOut := beforeNext || (budget.valid() && tarBudgetStop(budget))
 				partial := &treeOut{
 					Local: localRoot, Remote: remoteDir, Mode: mode, OK: false,
 					Files: committed, Bytes: committedBytes,
-					TreePlanned: files, TreeFailed: 1, TreeNotDone: notDone,
-					Error: msg, Errors: []string{msg},
+					TreePlanned: files, TreeFailed: failed, TreeNotDone: notDone,
+					TimedOut: timedOut, Error: msg, Errors: []string{msg},
 				}
-				return partial, errors.New(msg), exitFailed
+				code := exitFailed
+				if timedOut {
+					code = exitTimeout
+				}
+				return partial, errors.New(msg), code
 			}
 			return &treeOut{
 				Local: localRoot, Remote: remoteDir, Mode: mode, OK: true,
@@ -679,9 +725,19 @@ func runTarGetImpl(id string, ch <-chan wa.Msg, doneCh <-chan struct{}, sub *req
 // tarGet 从远端目录拉取 tar 流（可选 gzip），经 WSS 控制通道仅走 fbegin/fchunk/fend；
 // 校验通过后才解包到同父目录隔离暂存目录并按逐文件原子替换提交到 localDir。
 func (c *ctl) tarGet(agentID, remoteDir, localDir string, opts xferOpts, timeout time.Duration) (*treeOut, int) {
+	return c.tarGetWithin(agentID, remoteDir, localDir, opts, timeout, c.budgetFrom(timeout, true))
+}
+
+func (c *ctl) tarGetWithin(agentID, remoteDir, localDir string, opts xferOpts, timeout time.Duration, budget waitBudget) (*treeOut, int) {
 	res := &treeOut{Agent: agentID, Remote: remoteDir, Local: localDir, Mode: "tar"}
 	if opts.Compress {
 		res.Mode = "tar-gzip"
+	}
+	if !budget.valid() || budget.expired() {
+		res.Error = "tar get timeout before dispatch: wait budget exhausted; nothing was sent"
+		res.Errors = append(res.Errors, res.Error)
+		res.TimedOut = true
+		return res, exitTimeout
 	}
 	localRoot, rerr := resolveTarLocalRoot(localDir)
 	if rerr != nil {
@@ -690,7 +746,6 @@ func (c *ctl) tarGet(agentID, remoteDir, localDir string, opts xferOpts, timeout
 	}
 	res.Local = localRoot
 	id := c.nextRequestID("tg")
-	budget := c.budgetFrom(timeout, true)
 	sub, oerr := c.openRequest(id, agentID, "fbegin", "fchunk", "fend", "err")
 	if oerr != nil {
 		res.Error = "request could not be registered: " + oerr.Error()
@@ -706,6 +761,9 @@ func (c *ctl) tarGet(agentID, remoteDir, localDir string, opts xferOpts, timeout
 		return res, errCode(serr)
 	}
 	out, derr, code := runTarGetTracked(id, sub, localRoot, remoteDir, opts.Compress, timeout, budget)
+	if code == exitTimeout {
+		res.TimedOut = true
+	}
 	if derr != nil {
 		res.Error = derr.Error()
 		res.Errors = append(res.Errors, res.Error)
@@ -763,9 +821,19 @@ func validateTarFend(m *wa.Msg, wireSize int64, sum string) error {
 // SHA256 后发送 tarput(Size+SHA256)、分块、fend(Size+SHA256)；只有远端 fend OK
 // 且长度/摘要一致才报成功，串流/回执失败显式报错（结果未知时不自动重试）。
 func (c *ctl) tarPut(agentID, localDir, remoteDir string, opts xferOpts, timeout time.Duration) (*treeOut, int) {
+	return c.tarPutWithin(agentID, localDir, remoteDir, opts, timeout, c.budgetFrom(timeout, true))
+}
+
+func (c *ctl) tarPutWithin(agentID, localDir, remoteDir string, opts xferOpts, timeout time.Duration, budget waitBudget) (*treeOut, int) {
 	res := &treeOut{Agent: agentID, Local: localDir, Remote: remoteDir, Mode: "tar"}
 	if opts.Compress {
 		res.Mode = "tar-gzip"
+	}
+	if !budget.valid() || budget.expired() {
+		res.Error = "tar put timeout before dispatch: wait budget exhausted; nothing was sent"
+		res.Errors = append(res.Errors, res.Error)
+		res.TimedOut = true
+		return res, exitTimeout
 	}
 	fail := func(msg string, code int) (*treeOut, int) {
 		res.OK = false
@@ -808,6 +876,10 @@ func (c *ctl) tarPut(agentID, localDir, remoteDir string, opts xferOpts, timeout
 	if cerr := tf.Close(); werr == nil {
 		werr = cerr
 	}
+	if tarBudgetStop(budget) {
+		res.TimedOut = true
+		return fail("build tar timeout: wait budget exhausted; nothing was sent", exitTimeout)
+	}
 	if werr != nil {
 		return fail("build tar: "+werr.Error(), exitFailed)
 	}
@@ -826,9 +898,8 @@ func (c *ctl) tarPut(agentID, localDir, remoteDir string, opts xferOpts, timeout
 	if opts.Compress {
 		tstate = "gz"
 	}
-	// One explicit budget covers tar write-queue/writes/receipt waits; the
-	// fack wait keeps its 20s phase cap within the shared deadline.
-	budget := c.budgetFrom(timeout, true)
+	// One explicit budget covers local tar build, write-queue/writes and receipt
+	// waits; the fack wait keeps its 20s phase cap within the shared deadline.
 	sub, oerr := c.openRequest(id, agentID, "fack", "fend", "err")
 	if oerr != nil {
 		res.TreeNotDone = files
@@ -843,6 +914,10 @@ func (c *ctl) tarPut(agentID, localDir, remoteDir string, opts xferOpts, timeout
 	m, werr2 := sub.wait(budget.capped(20*time.Second), "fack", "err")
 	if werr2 != nil {
 		res.TreeNotDone = files
+		if budget.expired() || errors.Is(werr2, errTimeout) {
+			res.TimedOut = true
+			return fail("tarput fack timeout: "+werr2.Error(), exitTimeout)
+		}
 		return fail("tarput fack: "+werr2.Error(), errCode(werr2))
 	}
 	if m.T == "err" {
@@ -872,6 +947,11 @@ func (c *ctl) tarPut(agentID, localDir, remoteDir string, opts xferOpts, timeout
 			}
 			sent += int64(n)
 		}
+		if tarBudgetStop(budget) {
+			res.TimedOut = true
+			res.TreeNotDone = files
+			return fail("send tar timeout: wait budget exhausted before next chunk (no fend sent; no files committed)", exitTimeout)
+		}
 		if rerr != nil {
 			if rerr == io.EOF {
 				break
@@ -891,7 +971,12 @@ func (c *ctl) tarPut(agentID, localDir, remoteDir string, opts xferOpts, timeout
 	}
 	m, werr2 = sub.wait(budget, "fend", "err")
 	if werr2 != nil {
-		return fail("tar upload result unknown: "+werr2.Error()+" (remote may contain a partial commit; no automatic retry)", errCode(werr2))
+		code := errCode(werr2)
+		if budget.expired() || errors.Is(werr2, errTimeout) {
+			code = exitTimeout
+			res.TimedOut = true
+		}
+		return fail("tar upload result unknown: "+werr2.Error()+" (remote may contain a partial commit; no automatic retry)", code)
 	}
 	if m.T == "err" {
 		return fail("remote tarput failed after sending the archive: "+m.Msg+" (remote may contain a partial commit; no automatic retry)", exitFailed)

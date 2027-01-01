@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -114,10 +115,20 @@ func (c *ctl) getJSON(agentID, remote, local string, offset int64, rate int, tim
 // getJSONWithExpectation 下载文件；exp 非空时（计划同步）必须在替换本地目标前
 // 同时满足计划给出的长度与摘要。任何失败都不会替换旧文件。
 func (c *ctl) getJSONWithExpectation(agentID, remote, local string, offset int64, rate int, timeout time.Duration, opts xferOpts, exp *fileExpectation) (*fileOut, int) {
-	budget := c.budgetFrom(timeout, true)
+	return c.getJSONWithExpectationWithin(agentID, remote, local, offset, rate, timeout, opts, exp, c.budgetFrom(timeout, true))
+}
+
+// getJSONWithExpectationWithin is the shared-budget form used by recursive
+// transfers. Every file attempt in one tree observes the same absolute
+// deadline; a zero/invalid budget is fail-closed as expired.
+func (c *ctl) getJSONWithExpectationWithin(agentID, remote, local string, offset int64, rate int, timeout time.Duration, opts xferOpts, exp *fileExpectation, budget waitBudget) (*fileOut, int) {
 	localPath := resolveLocal(local, remote)
 	res := &fileOut{Agent: agentID, Remote: remote, Local: localPath}
 	start := time.Now()
+	if !budget.valid() || budget.expired() {
+		res.Error = errTimeout.Error()
+		return res, exitTimeout
+	}
 	if offset < 0 {
 		res.Error = "invalid negative resume offset"
 		return res, exitFailed
@@ -156,7 +167,7 @@ func (c *ctl) getJSONWithExpectation(agentID, remote, local string, offset int64
 					wantSHA = exp.SHA256
 				}
 				if wantSHA == "" {
-					if st, code := c.statPath(agentID, remote, true, 30*time.Second); code == exitOK {
+					if st, code := c.statWithin(agentID, remote, true, budget.capped(30*time.Second)); code == exitOK {
 						wantSHA = st.SHA256
 					}
 				}
@@ -1026,9 +1037,16 @@ type lsOut struct {
 }
 
 func (c *ctl) listDir(agentID, p string, recursive bool, timeout time.Duration) (*lsOut, int) {
+	return c.listDirWithin(agentID, p, recursive, c.budgetFrom(timeout, true))
+}
+
+func (c *ctl) listDirWithin(agentID, p string, recursive bool, budget waitBudget) (*lsOut, int) {
 	res := &lsOut{Agent: agentID, Path: p}
+	if !budget.valid() || budget.expired() {
+		res.Error = errTimeout.Error()
+		return res, exitTimeout
+	}
 	id := c.nextRequestID("l")
-	budget := c.budgetFrom(timeout, true)
 	sub, oerr := c.openRequest(id, agentID, "ls", "err")
 	if oerr != nil {
 		res.Error = "request could not be registered: " + oerr.Error()
@@ -1124,11 +1142,12 @@ type treeOut struct {
 	DeleteStoppedAt string `json:"deleteStoppedAt,omitempty"` // 删除循环因失败/取消/绑定失效停止时所在的计划项
 	// TreePlanned/TreeFailed/TreeNotDone 是目录树传输（putTree/getTree/tar）的
 	// 树级文件计数：Planned=进入传输计划的文件数（不含已跳过），
-	// Failed=已尝试但失败，NotDone=因取消/连接关闭未尝试（仍按项判断，非全树统一预算）。
+	// Failed=已尝试但失败，NotDone=因取消/连接关闭/整树总预算耗尽未尝试。
 	TreePlanned int      `json:"treePlanned,omitempty"`
 	TreeFailed  int      `json:"treeFailed,omitempty"`
 	TreeNotDone int      `json:"treeNotDone,omitempty"`
 	Cancelled   bool     `json:"cancelled,omitempty"`
+	TimedOut    bool     `json:"timedOut,omitempty"`
 	Bytes       int64    `json:"bytes"`
 	Errors      []string `json:"errors,omitempty"`
 	Error       string   `json:"error,omitempty"`
@@ -1139,6 +1158,7 @@ type treeOut struct {
 var putTreeWalkDir = filepath.WalkDir
 
 func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout time.Duration, opts xferOpts, extra ...putOption) (*treeOut, int) {
+	budget := c.budgetFrom(timeout, true)
 	res := &treeOut{Agent: agentID, Local: localDir, Remote: remoteDir}
 	// An optional explicit approval (REPL recursive put) is frozen at the tree
 	// root. Validate it before any remote dispatch and derive a per-file approval
@@ -1160,10 +1180,25 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 	if aerr := checkTreeApproval(); aerr != nil {
 		return failApproval(aerr)
 	}
+	if !budget.valid() || budget.expired() {
+		msg := "put tree timeout before dispatch: wait budget exhausted; nothing was sent"
+		res.Error = msg
+		res.Errors = append(res.Errors, msg)
+		res.TimedOut = true
+		return res, exitTimeout
+	}
 	if opts.Tar {
 		// tarPut has no per-chunk approval hook yet; the tree-level approval is
 		// still checked before tarPut is allowed to dispatch anything.
-		tres, code := c.tarPut(agentID, localDir, remoteDir, opts, timeout)
+		tarTimeout := treeLegacyTimeout(budget, timeout)
+		if budget.kind == budgetDeadline && tarTimeout <= 0 {
+			msg := "put tree timeout before tar dispatch: wait budget exhausted; nothing was sent"
+			res.Error = msg
+			res.Errors = append(res.Errors, msg)
+			res.TimedOut = true
+			return res, exitTimeout
+		}
+		tres, code := c.tarPutWithin(agentID, localDir, remoteDir, opts, timeout, budget)
 		if tres != nil && opts.Path.URelayOnly {
 			tres.PathNote = "tar uses the wss-relay stream protocol; --urelay does not apply"
 		}
@@ -1237,7 +1272,7 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 		if aerr := checkTreeApproval(); aerr != nil {
 			return failApproval(aerr)
 		}
-		lr, code := c.listDir(agentID, remoteDir, true, timeout)
+		lr, code := c.listDirWithin(agentID, remoteDir, true, budget)
 		if aerr := checkTreeApproval(); aerr != nil {
 			return failApproval(aerr)
 		}
@@ -1250,6 +1285,10 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 			res.Errors = append(res.Errors, msg)
 			if code == exitOK {
 				code = exitFailed
+			}
+			if code == exitTimeout || budget.expired() {
+				res.TimedOut = true
+				code = exitTimeout
 			}
 			return res, code
 		}
@@ -1266,7 +1305,7 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 					if aerr := checkTreeApproval(); aerr != nil {
 						return failApproval(aerr)
 					}
-					if st, sc := c.statPath(agentID, j.remote, true, timeout); sc == exitOK && st.SHA256 != "" {
+					if st, sc := c.statWithin(agentID, j.remote, true, budget.capped(30*time.Second)); sc == exitOK && st.SHA256 != "" {
 						if aerr := checkTreeApproval(); aerr != nil {
 							return failApproval(aerr)
 						}
@@ -1316,11 +1355,16 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 		go func() {
 			defer wg.Done()
 			for j := range work {
-				if syncCancelled(c) {
+				if blocked, timedOut := treeDispatchBlocked(c, budget); blocked {
 					mu.Lock()
 					res.TreeNotDone++
-					res.Cancelled = true
-					res.Errors = append(res.Errors, j.rel+": cancelled/connection closed before upload")
+					if timedOut {
+						res.TimedOut = true
+						res.Errors = append(res.Errors, j.rel+": wait budget exhausted before upload; request not sent")
+					} else {
+						res.Cancelled = true
+						res.Errors = append(res.Errors, j.rel+": cancelled/connection closed before upload")
+					}
 					mu.Unlock()
 					continue
 				}
@@ -1343,7 +1387,7 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 					}
 					fileExtra = []putOption{withPutApproval(child)}
 				}
-				r, _ := c.putJSON(agentID, j.local, j.remote, rate, timeout, workerOpts, fileExtra...)
+				r, fileCode := c.putJSON(agentID, j.local, j.remote, rate, timeout, workerOpts, append(fileExtra, withPutBudget(budget))...)
 				mu.Lock()
 				if r != nil && r.OK {
 					if !r.Skipped {
@@ -1354,6 +1398,12 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 					res.TreeFailed++
 					if syncCancelled(c) {
 						res.Cancelled = true
+					}
+					if budget.expired() {
+						res.TimedOut = true
+					}
+					if fileCode == exitTimeout {
+						res.TimedOut = true
 					}
 					msg := "put failed"
 					if r != nil && r.Error != "" {
@@ -1373,9 +1423,29 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 							continue
 						}
 					}
-					if err := c.send(&wa.Msg{T: "chtimes", Agent: agentID, Path: j.remote, ModTime: j.mtime}); err != nil {
+					if blocked, timedOut := treeDispatchBlocked(c, budget); blocked {
 						mu.Lock()
-						res.Errors = append(res.Errors, j.rel+": chtimes not sent: "+err.Error())
+						if timedOut {
+							res.TimedOut = true
+							res.Errors = append(res.Errors, j.rel+": file uploaded but chtimes not sent: wait budget exhausted")
+						} else {
+							res.Cancelled = true
+							res.Errors = append(res.Errors, j.rel+": file uploaded but chtimes not sent: connection closed")
+						}
+						mu.Unlock()
+						continue
+					}
+					msg := &wa.Msg{T: "chtimes", Agent: agentID, Path: j.remote, ModTime: j.mtime}
+					if delivery, err := c.writeGuarded(context.Background(), budget.capped(defaultWriteTimeout), msg, checkTreeApproval); err != nil {
+						status := "chtimes not sent"
+						if delivery == writeUncertain {
+							status = "chtimes delivery uncertain"
+						}
+						mu.Lock()
+						if budget.expired() || errors.Is(err, errBudgetExpired) {
+							res.TimedOut = true
+						}
+						res.Errors = append(res.Errors, j.rel+": "+status+": "+err.Error())
 						mu.Unlock()
 					}
 				}
@@ -1383,10 +1453,14 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 		}()
 	}
 	wg.Wait()
-	if len(res.Errors) > 0 || res.TreeFailed > 0 || res.TreeNotDone > 0 || res.Cancelled {
+	if len(res.Errors) > 0 || res.TreeFailed > 0 || res.TreeNotDone > 0 || res.Cancelled || res.TimedOut {
 		res.OK = false
 		res.Error = fmt.Sprintf("tree put incomplete: planned=%d completed=%d failed=%d notDone=%d; no automatic retry", res.TreePlanned, res.Files, res.TreeFailed, res.TreeNotDone)
-		return res, exitFailed
+		code := exitFailed
+		if res.TimedOut {
+			code = exitTimeout
+		}
+		return res, code
 	}
 	if opts.Path.URelayOnly && rate != 0 {
 		res.PathNote = "rate-limited transfer uses wss-relay; --urelay skipped"
@@ -1396,16 +1470,19 @@ func (c *ctl) putTree(agentID, localDir, remoteDir string, rate int, timeout tim
 }
 
 // getTreeListDir 是普通目录下载清单读取的测试注入点；生产实现调用 c.listDir。
-var getTreeListDir = func(c *ctl, agentID, remoteDir string, timeout time.Duration) (*lsOut, int) {
-	return c.listDir(agentID, remoteDir, true, timeout)
-}
+var getTreeListDir func(c *ctl, agentID, remoteDir string, timeout time.Duration) (*lsOut, int)
 
 func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout time.Duration, opts xferOpts) (*treeOut, int) {
+	budget := c.budgetFrom(timeout, true)
 	if opts.Tar {
 		if opts.Delete || opts.DeletePlan != nil {
 			return &treeOut{Agent: agentID, Remote: remoteDir, Local: localDir, Error: "sync --delete is not supported with --tar; no files were deleted"}, exitFailed
 		}
-		res, code := c.tarGet(agentID, remoteDir, localDir, opts, timeout)
+		tarTimeout := treeLegacyTimeout(budget, timeout)
+		if budget.kind == budgetDeadline && tarTimeout <= 0 {
+			return &treeOut{Agent: agentID, Remote: remoteDir, Local: localDir, TimedOut: true, Error: "get tree timeout before tar dispatch: wait budget exhausted; nothing was sent"}, exitTimeout
+		}
+		res, code := c.tarGetWithin(agentID, remoteDir, localDir, opts, timeout, budget)
 		if res != nil && opts.Path.URelayOnly {
 			res.PathNote = "tar uses the wss-relay stream protocol; --urelay does not apply"
 		}
@@ -1418,9 +1495,15 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 		if opts.DeletePlan == nil {
 			return &treeOut{Agent: agentID, Remote: remoteDir, Local: localDir, Error: "sync --delete refused: a validated change plan must be approved and bound through the safety gate (xferOpts.DeletePlan is empty); no files were deleted"}, exitDenied
 		}
-		return c.getTreeSyncDelete(agentID, remoteDir, localDir, rate, timeout, opts)
+		return c.getTreeSyncDeleteWithin(agentID, remoteDir, localDir, rate, timeout, opts, budget)
 	}
 	res := &treeOut{Agent: agentID, Remote: remoteDir, Local: localDir}
+	if !budget.valid() || budget.expired() {
+		res.Error = "get tree timeout before dispatch: wait budget exhausted; nothing was sent"
+		res.Errors = append(res.Errors, res.Error)
+		res.TimedOut = true
+		return res, exitTimeout
+	}
 	localRoot, rerr := filepath.Abs(localDir)
 	if rerr != nil {
 		res.Error = "resolve local root: " + rerr.Error()
@@ -1445,7 +1528,7 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 		res.Errors = append(res.Errors, res.Error)
 		return res, exitFailed
 	}
-	lr, code := getTreeListDir(c, agentID, remoteDir, timeout)
+	lr, code := treeListDirWithin(c, agentID, remoteDir, timeout, budget)
 	if code != exitOK || lr == nil {
 		if lr != nil && strings.TrimSpace(lr.Error) != "" {
 			res.Error = lr.Error
@@ -1456,7 +1539,17 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 		if code == exitOK {
 			code = exitFailed
 		}
+		if code == exitTimeout || budget.expired() {
+			res.TimedOut = true
+			code = exitTimeout
+		}
 		return res, code
+	}
+	if budget.expired() {
+		res.Error = "get tree timeout after remote listing: wait budget exhausted; no files were downloaded"
+		res.Errors = append(res.Errors, res.Error)
+		res.TimedOut = true
+		return res, exitTimeout
 	}
 	entries, verr := manifestEntriesFromListing(lr, false)
 	if verr != nil {
@@ -1481,6 +1574,12 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 			res.Errors = append(res.Errors, res.Error)
 			return res, exitFailed
 		}
+		if budget.expired() {
+			res.Error = "get tree timeout while planning local targets: wait budget exhausted; no files were downloaded"
+			res.Errors = append(res.Errors, res.Error)
+			res.TimedOut = true
+			return res, exitTimeout
+		}
 		if lerr := ensureLocalSafeNoSymlinks(localRoot, lp); lerr != nil {
 			res.TreePlanned++
 			res.TreeFailed++
@@ -1504,10 +1603,22 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 		skip := false
 		if (opts.Sync || (opts.SkipExisting && !opts.Overwrite)) && localExists && lfi.Size() == e.Size {
 			if opts.Checksum {
-				if st, sc := c.statPath(agentID, joinRemote(remoteDir, e.Path), true, timeout); sc == exitOK && st.SHA256 != "" {
+				if st, sc := c.statWithin(agentID, joinRemote(remoteDir, e.Path), true, budget.capped(30*time.Second)); sc == exitOK && st.SHA256 != "" {
+					if budget.expired() {
+						res.Error = "get tree timeout after checksum lookup: wait budget exhausted; no files were downloaded"
+						res.Errors = append(res.Errors, res.Error)
+						res.TimedOut = true
+						return res, exitTimeout
+					}
 					if lsha, herr := sha256File(lp); herr == nil && strings.EqualFold(lsha, st.SHA256) {
 						skip = true
 					}
+				}
+				if budget.expired() {
+					res.Error = "get tree timeout while checking existing files: wait budget exhausted; no files were downloaded"
+					res.Errors = append(res.Errors, res.Error)
+					res.TimedOut = true
+					return res, exitTimeout
 				}
 			} else if !opts.Sync || lfi.ModTime().Unix() == e.MTime {
 				skip = true
@@ -1558,15 +1669,20 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 		go func() {
 			defer wg.Done()
 			for j := range work {
-				if syncCancelled(c) {
+				if blocked, timedOut := treeDispatchBlocked(c, budget); blocked {
 					mu.Lock()
 					res.TreeNotDone++
-					res.Cancelled = true
-					res.Errors = append(res.Errors, j.name+": cancelled/connection closed before download")
+					if timedOut {
+						res.TimedOut = true
+						res.Errors = append(res.Errors, j.name+": wait budget exhausted before download; request not sent")
+					} else {
+						res.Cancelled = true
+						res.Errors = append(res.Errors, j.name+": cancelled/connection closed before download")
+					}
 					mu.Unlock()
 					continue
 				}
-				r, _ := c.getJSON(agentID, j.remote, j.local, j.off, rate, timeout, workerOpts)
+				r, fileCode := c.getJSONWithExpectationWithin(agentID, j.remote, j.local, j.off, rate, timeout, workerOpts, nil, budget)
 				mu.Lock()
 				if r != nil && r.OK {
 					res.Files++
@@ -1575,6 +1691,12 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 					res.TreeFailed++
 					if syncCancelled(c) {
 						res.Cancelled = true
+					}
+					if budget.expired() {
+						res.TimedOut = true
+					}
+					if fileCode == exitTimeout {
+						res.TimedOut = true
 					}
 					msg := "get failed"
 					if r != nil && r.Error != "" {
@@ -1591,10 +1713,14 @@ func (c *ctl) getTree(agentID, remoteDir, localDir string, rate int, timeout tim
 		}()
 	}
 	wg.Wait()
-	if len(res.Errors) > 0 || res.TreeFailed > 0 || res.TreeNotDone > 0 || res.Cancelled {
+	if len(res.Errors) > 0 || res.TreeFailed > 0 || res.TreeNotDone > 0 || res.Cancelled || res.TimedOut {
 		res.OK = false
 		res.Error = fmt.Sprintf("tree get incomplete: planned=%d completed=%d failed=%d notDone=%d; no automatic retry", res.TreePlanned, res.Files, res.TreeFailed, res.TreeNotDone)
-		return res, exitFailed
+		code := exitFailed
+		if res.TimedOut {
+			code = exitTimeout
+		}
+		return res, code
 	}
 	if opts.Path.URelayOnly && rate != 0 {
 		res.PathNote = "rate-limited transfer uses wss-relay; --urelay skipped"
