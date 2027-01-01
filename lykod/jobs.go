@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"os/exec"
 	"strconv"
 	"sync"
@@ -321,7 +322,13 @@ func (a *agent) stopShell(id string) {
 	a.mu.Lock()
 	c := a.shells[id]
 	a.mu.Unlock()
-	if c != nil && c.Process != nil {
+	if c == nil || c.Process == nil {
+		return
+	}
+	// shell_stop can arrive while the node stays connected. Once Wait
+	// removes the shell, disconnect cleanup cannot find its descendants.
+	if err := killTree(c); err != nil && !errors.Is(err, errProcessGone) {
+		log.Print("shell_stop: process tree cleanup failed; child processes may remain")
 		_ = c.Process.Kill()
 	}
 }

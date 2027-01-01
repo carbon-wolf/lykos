@@ -320,6 +320,17 @@ func TestN1DisconnectKillsExecProcessTree(t *testing.T) {
 
 // TestN1DisconnectKillsShellProcessTree 验证交互 shell 断线清理同样使用 killTree。
 func TestN1DisconnectKillsShellProcessTree(t *testing.T) {
+	n1CheckShellProcessTree(t, false)
+}
+
+// On controller loss the hub sends shell_stop while the node stays connected.
+// Verify descendants before closing the node connection can mask a leak.
+func TestR1ControllerStopKillsShellProcessTree(t *testing.T) {
+	n1CheckShellProcessTree(t, true)
+}
+
+func n1CheckShellProcessTree(t *testing.T, stopOnly bool) {
+	t.Helper()
 	ds := n1StartDisconnectServer(t)
 	a := n1Agent()
 	a.id = "node-test"
@@ -344,6 +355,18 @@ func TestN1DisconnectKillsShellProcessTree(t *testing.T) {
 		n1KillPID(parentPID)
 		n1KillPID(childPID)
 	})
+
+	if stopOnly {
+		defer func() {
+			_ = sc.Close()
+			n1RunReturnsWithin(t, errCh, "after shell stop", 10*time.Second)
+		}()
+		ds.send(t, sc, &wa.Msg{T: "shell_stop", ID: "sh-tree"})
+		ds.waitMsg(t, 10*time.Second, "shell_exit", func(m *wa.Msg) bool { return m.T == "shell_exit" && m.ID == "sh-tree" })
+		n1WaitPidGone(t, childPID, "stopped shell grandchild", 3*time.Second)
+		n1WaitPidGone(t, parentPID, "stopped shell parent", 3*time.Second)
+		return
+	}
 
 	_ = sc.Close()
 	n1RunReturnsWithin(t, errCh, "shell disconnect", 10*time.Second)
