@@ -560,7 +560,7 @@ func TestRecheckSyncPreservesUnplannedNewFiles(t *testing.T) {
 // manifest covers a file the plan does not. It also checks structural validation
 // of keep items (baseline/remote binding/skipped count).
 func TestRecheckSyncPlanRetainsCompleteExpectedSet(t *testing.T) {
-	root := t.TempDir()
+	root := n1SyncTempRoot(t)
 	localContent := map[string]string{
 		"keep1.txt": "same-1",
 		"keep2.txt": "same-2",

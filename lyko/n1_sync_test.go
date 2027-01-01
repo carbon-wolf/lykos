@@ -54,12 +54,29 @@ func n1InstallSyncHooks(
 	}
 }
 
+// Plans bind to resolved paths. On Windows, TempDir can contain an 8.3
+// alias even when the directory itself is not a symlink.
+func n1SyncTempRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func n1FakeDownloader(root string, content map[string]string, failures map[string]n1DlFail, calls *int) func(c *ctl, agentID, remote, local string, exp *fileExpectation, rate int, timeout time.Duration, opts xferOpts) (*fileOut, int) {
 	return func(c *ctl, agentID, remote, local string, exp *fileExpectation, rate int, timeout time.Duration, opts xferOpts) (*fileOut, int) {
 		if calls != nil {
 			*calls++
 		}
-		rel, err := filepath.Rel(root, local)
+		// Use the same path spelling as the planned download, even when
+		// the caller intentionally passed the raw temporary directory.
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return &fileOut{Agent: agentID, Remote: remote, Local: local, Error: err.Error()}, exitFailed
+		}
+		rel, err := filepath.Rel(resolved, local)
 		if err != nil {
 			return &fileOut{Agent: agentID, Remote: remote, Local: local, Error: "bad local path: " + err.Error()}, exitFailed
 		}
@@ -275,7 +292,7 @@ func TestN1SyncPlanRefusesEmptyRemoteManifestWithLocalFiles(t *testing.T) {
 }
 
 func TestN1SyncDeleteNormalApprovedDeletionAndAuditBinding(t *testing.T) {
-	root := t.TempDir()
+	root := n1SyncTempRoot(t)
 	files := map[string]string{
 		"keep.txt":       "old",
 		"unchanged.txt":  "same",
@@ -980,7 +997,7 @@ func TestN1SyncDeleteDownloadBaselineChangeSkipsOverwriteAndDeletes(t *testing.T
 }
 
 func TestN1ApprovedPlanRevalidatesCaseFoldingAndActions(t *testing.T) {
-	root := t.TempDir()
+	root := n1SyncTempRoot(t)
 	remoteRoot := "C:\\remote\\tree"
 	// A resealed plan that contains both a download of README.md and a delete of
 	// readme.md must be rejected by validateApprovedSyncPlan's case-fold recheck.

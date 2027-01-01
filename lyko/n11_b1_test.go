@@ -502,7 +502,7 @@ func TestN11ApprovalBinding(t *testing.T) {
 	})
 
 	t.Run("plan digest and agent are checked separately", func(t *testing.T) {
-		root := t.TempDir()
+		root := n1SyncTempRoot(t)
 		remoteRoot := "remote/tree"
 		p := n11ValidPlanForTest(t, root, "node1", remoteRoot)
 		opts := xferOpts{Sync: true, Delete: true, DeletePlan: p, Path: pathPolicy{URelayOnly: true}}
@@ -537,7 +537,7 @@ func TestN11ApprovalBinding(t *testing.T) {
 	})
 
 	t.Run("mutated plan or options invalidate", func(t *testing.T) {
-		root := t.TempDir()
+		root := n1SyncTempRoot(t)
 		remoteRoot := "remote/tree"
 		p := n11ValidPlanForTest(t, root, "node1", remoteRoot)
 		opts := xferOpts{Sync: true, Delete: true, DeletePlan: p}

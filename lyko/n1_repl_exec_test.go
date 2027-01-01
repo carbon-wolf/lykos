@@ -488,7 +488,7 @@ func TestN1ReplGetDeleteRequiresExplicitPlanFlags(t *testing.T) {
 }
 
 func TestN1ReplGetDeletePlanBindingAndExecution(t *testing.T) {
-	root := t.TempDir()
+	root := n1SyncTempRoot(t)
 	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +542,7 @@ func TestN1ReplGetDeletePlanBindingAndExecution(t *testing.T) {
 }
 
 func TestN1ReplGetDeleteDeclineBindsPlanAndDeletesNothing(t *testing.T) {
-	root := t.TempDir()
+	root := n1SyncTempRoot(t)
 	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +598,7 @@ func TestN1ReplGetDeleteDeclineBindsPlanAndDeletesNothing(t *testing.T) {
 
 func TestN1ReplGetDeleteBackgroundConfirmsBoundPlanBeforeStart(t *testing.T) {
 	t.Run("declined background never starts", func(t *testing.T) {
-		root := t.TempDir()
+		root := n1SyncTempRoot(t)
 		extra := filepath.Join(root, "extra.txt")
 		if err := os.WriteFile(extra, []byte("local-extra"), 0o644); err != nil {
 			t.Fatal(err)
@@ -660,7 +660,7 @@ func TestN1ReplGetDeleteBackgroundConfirmsBoundPlanBeforeStart(t *testing.T) {
 	})
 
 	t.Run("approved background delete runs bound plan", func(t *testing.T) {
-		root := t.TempDir()
+		root := n1SyncTempRoot(t)
 		extra := filepath.Join(root, "extra.txt")
 		if err := os.WriteFile(extra, []byte("local-extra"), 0o644); err != nil {
 			t.Fatal(err)
@@ -715,7 +715,7 @@ func TestN1ReplGetDeleteBackgroundConfirmsBoundPlanBeforeStart(t *testing.T) {
 }
 
 func TestN1ReplGetDeleteRemoteChangeAfterPlanAborts(t *testing.T) {
-	root := t.TempDir()
+	root := n1SyncTempRoot(t)
 	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
