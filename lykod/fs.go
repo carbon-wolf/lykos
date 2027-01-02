@@ -940,6 +940,18 @@ func (a *agent) doLs(m *wa.Msg) {
 	}
 	entries := make([]wa.Entry, 0, 32)
 	fail := func(msg string) { a.send(&wa.Msg{T: "err", ID: m.ID, Msg: msg}) }
+	tooLarge := fmt.Errorf("listing too large for one response frame (limit %d bytes); list subdirectories separately and do not rely on a truncated result", wa.MaxWSMessage)
+	// Names are a lower bound on wire size. Stop accumulating as soon as
+	// even the names cannot fit. The final encoding check includes metadata.
+	remaining := wa.MaxWSMessage
+	add := func(e wa.Entry) error {
+		remaining -= len(e.Name)
+		if remaining < 0 {
+			return tooLarge
+		}
+		entries = append(entries, e)
+		return nil
+	}
 	if m.Recursive {
 		root := filepath.Clean(p)
 		werr := walkDirFn(root, func(path string, d os.DirEntry, werr error) error {
@@ -962,41 +974,56 @@ func (a *agent) doLs(m *wa.Msg) {
 				e.Size = info.Size()
 			}
 			e.MTime = info.ModTime().Unix()
-			entries = append(entries, e)
-			return nil
+			return add(e)
 		})
 		if werr != nil {
 			fail("ls: " + werr.Error())
 			return
 		}
 	} else {
-		des, derr := os.ReadDir(p)
-		if derr != nil {
-			fail(derr.Error())
+		if err := readFlatListing(p, add); err != nil {
+			fail("ls: " + err.Error())
 			return
 		}
-		for _, d := range des {
-			info, ierr := d.Info()
-			if ierr != nil {
-				fail("ls: " + ierr.Error())
-				return
-			}
-			e := wa.Entry{Name: d.Name(), Dir: d.IsDir(), MTime: info.ModTime().Unix()}
-			if !d.IsDir() {
-				e.Size = info.Size()
-			}
-			entries = append(entries, e)
-		}
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
-	// The hub drops the whole agent connection when one frame exceeds its read
-	// limit. Refuse an oversized listing here so this request alone reports a
-	// clear error instead of taking every route on the connection down with it.
 	if lsEncodingTooLarge(m.ID, p, entries) {
-		fail(fmt.Sprintf("ls: listing too large for one response frame (limit %d bytes); list subdirectories separately and do not rely on a truncated result", wa.MaxWSMessage))
+		fail("ls: " + tooLarge.Error())
 		return
 	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	a.send(&wa.Msg{T: "ls", ID: m.ID, Path: p, Entries: entries, OK: true, State: "complete"})
+}
+
+// Read in batches so an oversized directory need not be loaded and sorted
+// before the size guard can run. A failed batch never produces a partial ls.
+func readFlatListing(path string, add func(wa.Entry) error) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	for {
+		batch, err := dir.ReadDir(256)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		for _, d := range batch {
+			info, ierr := d.Info()
+			if ierr != nil {
+				return ierr
+			}
+			e := wa.Entry{Name: d.Name(), Dir: d.IsDir(), MTime: info.ModTime().Unix()}
+			if !e.Dir {
+				e.Size = info.Size()
+			}
+			if eerr := add(e); eerr != nil {
+				return eerr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+	}
 }
 
 func lsEncodingTooLarge(id, path string, entries []wa.Entry) bool {

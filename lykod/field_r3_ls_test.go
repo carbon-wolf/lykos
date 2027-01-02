@@ -44,12 +44,15 @@ func TestFieldR3RecursiveListingTooLargeIsExplicitError(t *testing.T) {
 	t.Cleanup(func() { walkDirFn = oldWalk })
 
 	long := strings.Repeat("x", 140)
+	visited := 0
 	makeWalk := func(n int) {
+		visited = 0
 		walkDirFn = func(root string, fn fs.WalkDirFunc) error {
 			if err := fn(root, r3FakeEntry{name: filepath.Base(root)}, nil); err != nil {
 				return err
 			}
 			for i := 0; i < n; i++ {
+				visited++
 				name := fmt.Sprintf("file-%06d-%s.bin", i, long)
 				if err := fn(filepath.Join(root, name), r3FakeEntry{name: name}, nil); err != nil {
 					return err
@@ -78,6 +81,9 @@ func TestFieldR3RecursiveListingTooLargeIsExplicitError(t *testing.T) {
 	big := n1NextReply(t, a)
 	if big.T != "err" || big.ID != "ls-big" || !strings.Contains(big.Msg, "too large") {
 		t.Fatalf("oversized listing must return explicit err, got type=%s id=%s state=%s entries=%d", big.T, big.ID, big.State, len(big.Entries))
+	}
+	if visited >= 30000 {
+		t.Fatalf("visited all %d entries after the frame limit was exceeded", visited)
 	}
 	if len(wa.EncodeMsg(big)) > wa.MaxWSMessage {
 		t.Fatal("error reply exceeds frame limit")
