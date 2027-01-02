@@ -810,6 +810,10 @@ type b6CallResult struct {
 }
 
 func b6RouteHandshake(h *n11TestHub, m wa.Msg) {
+	if m.T == "ping" && m.State == wa.P2PRelayOnlyProbe {
+		h.Route(wa.Msg{T: "pong", ID: m.ID, State: wa.P2PRelayOnlyCapability})
+		return
+	}
 	if m.T == "p2p" && m.Cmd == "init" {
 		h.Route(wa.Msg{T: "p2p", ID: m.ID, Cmd: "ack", D: "ack"})
 		h.Route(wa.Msg{T: "p2p", ID: m.ID, Cmd: "cand", D: string(wa.EncodeCands([]wa.P2PCand{{Kind: 1, Addr: "127.0.0.1:9"}}))})

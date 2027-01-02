@@ -276,12 +276,13 @@ func p2pPolicyGetRangeHookIsDefault(fn, def func(c *ctl, agentID, remote, partPa
 	return reflect.ValueOf(fn).Pointer() == reflect.ValueOf(def).Pointer()
 }
 func (op p2pOp) msg(agentID, id, cmd, pub string) *wa.Msg {
-	state := ""
-	if op.gzip {
-		// 不用新加的 Gzip tag：p2p 信令需经 VPS 旧版 ctld 解码再编码转发，未知 tag 会被拒收；
-		// 改用 ctld 已认识的 State 字符串字段传递压缩标志。
-		state = "gz"
-	}
+	// 不用新加的 Gzip tag：p2p 信令需经旧版 hub 解码再编码转发，未知 tag 会被拒收。
+	// State 同时承载 gzip 与仅中继提示；两者均为旧版已知字段的透明字符串值。
+	// The relay-only marker is meaningful only on init, which creates the
+	// session. Reused-link "file" frames keep the legacy "gz"/"" encoding so an
+	// older node already holding a relay session still decodes gzip correctly.
+	relayOnly := op.policy.URelayOnly && cmd == "init"
+	state := wa.P2PInitState(op.gzip, relayOnly)
 	return &wa.Msg{
 		T: "p2p", Agent: agentID, ID: id, Cmd: cmd, Msg: op.op,
 		Path: op.path, Offset: op.offset, Size: op.size, SHA256: op.sha, State: state, D: pub,
@@ -766,6 +767,37 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 			}
 		}
 	}
+	if op.policy.URelayOnly {
+		if perr := c.probeURelayNode(ctx, budget, agentID, op.guard); perr != nil {
+			// Unknown probe failures stay non-retryable. In particular a guard
+			// error (approval/target invalidation) must never look like a
+			// transient network fault that allows changing paths.
+			code, kind := "urelay-probe", failureProtocol
+			switch {
+			case errors.Is(perr, errURelayCapability):
+				code, kind = "urelay-unsupported", failureProtocol
+			case putWaitCancelled(ctx, perr):
+				code, kind = "cancelled", failureCancel
+			case errors.Is(perr, errTimeout):
+				// Nothing operation-bearing was dispatched: a plain probe
+				// timeout is a transient network failure and keeps the
+				// documented WSS fallback (when budget/approval still allow).
+				code, kind = "urelay-probe-timeout", failureNetwork
+			case errors.Is(perr, errConnClosed):
+				code = "connection-closed"
+			default:
+				var re *urelayProbeRouteError
+				if errors.As(perr, &re) {
+					kind = classifyWSSErrText(re.msg)
+					if kind != failureNetwork {
+						kind = failureProtocol
+					}
+					code = "urelay-probe-route"
+				}
+			}
+			return p2pRes{}, newP2PErrorKind(op.op, p2pStateNotStarted, "", code, kind, perr)
+		}
+	}
 
 	var (
 		p    *wa.P2P
@@ -775,7 +807,15 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 		sess = op.session
 		p = op.callbackP
 	} else {
-		pp, err := wa.NewP2P(true, relayServerAddr())
+		// Relay-only never asks STUN for a mapped address or an egress interface.
+		// A fresh socket still has to exist to carry UDP relay packets.
+		var pp *wa.P2P
+		var err error
+		if op.policy.URelayOnly {
+			pp, err = wa.NewP2PRelayOnly(true)
+		} else {
+			pp, err = wa.NewP2P(true, relayServerAddr())
+		}
 		if err != nil {
 			return p2pRes{}, newP2PErrorKind(op.op, p2pStateNotStarted, "", "socket-init", failureLocal, errors.New("p2p-socket-init-fail"))
 		}
@@ -837,7 +877,10 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 	var agentCands []wa.P2PCand
 	var localCands []wa.P2PCand
 	derived, sentCands := false, false
-	for !derived || !sentCands {
+	relayOnly := op.policy.URelayOnly
+	// Relay-only waits for the identity handshake confirmation and nothing else:
+	// it neither collects local candidates nor waits for the peer's candidate list.
+	for !derived || (!relayOnly && !sentCands) {
 		wait := deadline.Sub(c.clock().Now())
 		if wait <= 0 {
 			kind := failureNetwork
@@ -866,7 +909,9 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 					return p2pRes{}, p2pPostInitError(op.op, "", "send-confirm", fmt.Errorf("send p2p confirm: %w", serr))
 				}
 			case "cand":
-				agentCands = wa.DecodeCands([]byte(m.D))
+				if !relayOnly {
+					agentCands = wa.DecodeCands([]byte(m.D))
+				}
 			case "err":
 				// 节点经信令明确拒绝：未提交且该次操作已结束。
 				return p2pRes{}, newP2PError(op.op, p2pStateFailed, "", m.Msg, errors.New(m.Msg))

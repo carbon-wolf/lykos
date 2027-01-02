@@ -35,6 +35,14 @@ func newP2PUDPConn(stunServer string) (*net.UDPConn, error) {
 	return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 }
 
+// newRelayOnlyP2PUDPConn is used when the controller/node has explicitly
+// selected UDP relay. The relay endpoint and its egress are already determined
+// by configuration/system routing; binding the first physical interface here
+// would break relay-only sessions through loopback or a VPN route.
+func newRelayOnlyP2PUDPConn() (*net.UDPConn, error) {
+	return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+}
+
 func listenWithIf(idx int) (*net.UDPConn, error) {
 	lc := &net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {

@@ -267,6 +267,23 @@ func NewP2P(isClient bool, stunServer ...string) (*P2P, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newP2PWithConn(conn, isClient)
+}
+
+// NewP2PRelayOnly constructs a UDP socket for an already-chosen relay server.
+// It neither probes STUN nor pins the socket to a physical interface (the
+// direct-path interface selection); the OS route for the relay address decides
+// the egress. This keeps loopback, VPN and other admin-routed relay endpoints
+// reachable without reintroducing candidate discovery.
+func NewP2PRelayOnly(isClient bool) (*P2P, error) {
+	conn, err := newRelayOnlyP2PUDPConn()
+	if err != nil {
+		return nil, err
+	}
+	return newP2PWithConn(conn, isClient)
+}
+
+func newP2PWithConn(conn *net.UDPConn, isClient bool) (*P2P, error) {
 	_ = conn.SetReadBuffer(8 << 20)
 	_ = conn.SetWriteBuffer(8 << 20)
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)

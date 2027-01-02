@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,15 +36,53 @@ type p2pReq struct {
 }
 
 func reqFromMsg(m *wa.Msg) p2pReq {
-	return p2pReq{op: m.Msg, path: m.Path, offset: m.Offset, size: m.Size, sha: m.SHA256, gzip: m.Gzip || m.State == "gz"}
+	gz, _ := wa.ParseP2PInitState(m.State)
+	return p2pReq{op: m.Msg, path: m.Path, offset: m.Offset, size: m.Size, sha: m.SHA256, gzip: m.Gzip || gz}
+}
+
+// nodeP2P is the narrow transport seam used by the node's P2P session code.
+// Production uses *wa.P2P; tests inject a scripted transport to prove that a
+// relay-only session never collects candidates or probes direct paths.
+type nodeP2P interface {
+	HandshakeStep([]byte) ([]byte, error)
+	ConfirmHandshake([]byte) error
+	Cands(string) []wa.P2PCand
+	Punch([]wa.P2PCand, time.Duration) (*net.UDPAddr, error)
+	CancelPunch()
+	SetupRelay(string, []byte, byte, string) error
+	JoinRelay(time.Duration) error
+	SendFileRange(*os.File, int64, int64, func(int64)) error
+	RecvStreamTo(io.WriterAt, int64, func(int64)) (int64, error)
+	Close()
+}
+
+// newP2PTransport is the underlying constructor seam. Tests replace it to
+// observe the exact arguments that would reach wa.NewP2P. A relay-only session
+// must not pass a STUN server: on Windows newP2PUDPConn probes STUN on every
+// physical interface whenever one is supplied.
+var newP2PTransport = func(isClient, relayOnly bool, stunServer string) (nodeP2P, error) {
+	if relayOnly {
+		return wa.NewP2PRelayOnly(isClient)
+	}
+	return wa.NewP2P(isClient, stunServer)
+}
+
+var newNodeP2P = func(relayOnly bool, stunServer string) (nodeP2P, error) {
+	if relayOnly {
+		// Never hand a STUN endpoint to a relay-only constructor: on Windows
+		// newP2PUDPConn probes every physical interface when one is supplied.
+		stunServer = ""
+	}
+	return newP2PTransport(false, relayOnly, stunServer)
 }
 
 type p2pSess struct {
-	p       *wa.P2P
-	cands   chan []wa.P2PCand
-	relayCh chan relayReq
-	opMu    sync.Mutex // 同一 UDP 通道上的文件流串行执行；不同通道之间完全并行
-	lastUse int64      // 最近一次使用时间的 UnixNano（原子读写）
+	p         nodeP2P
+	relayOnly bool // init carried the relay-only marker: no candidates/direct probing
+	cands     chan []wa.P2PCand
+	relayCh   chan relayReq
+	opMu      sync.Mutex // 同一 UDP 通道上的文件流串行执行；不同通道之间完全并行
+	lastUse   int64      // 最近一次使用时间的 UnixNano（原子读写）
 }
 
 func (s *p2pSess) touch() {
@@ -145,8 +184,10 @@ func (a *agent) handleP2P(m *wa.Msg) {
 		}(m.ID, m.D, m.E)
 		return
 	case "init":
-		// 只做轻量注册与密钥派生，立刻回主循环；慢速 STUN 候选收集放到后台 p2pRun 里做
-		p, err := wa.NewP2P(false, a.stunServer())
+		// 只做轻量注册与密钥派生，立刻回主循环；慢速 STUN 候选收集放到后台 p2pRun 里做。
+		// 仅中继会话连构造 socket 时都不带 STUN，避免 Windows 构造阶段的外联探测。
+		_, relayOnly := wa.ParseP2PInitState(m.State)
+		p, err := newNodeP2P(relayOnly, a.stunServer())
 		if err != nil {
 			a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "err", Msg: "newp2p"})
 			return
@@ -157,7 +198,7 @@ func (a *agent) handleP2P(m *wa.Msg) {
 			a.send(&wa.Msg{T: "p2p", ID: m.ID, Cmd: "err", Msg: "handshake"})
 			return
 		}
-		s := &p2pSess{p: p, cands: make(chan []wa.P2PCand, 1), relayCh: make(chan relayReq, 2)}
+		s := &p2pSess{p: p, relayOnly: relayOnly, cands: make(chan []wa.P2PCand, 1), relayCh: make(chan relayReq, 2)}
 		s.touch()
 		a.mu.Lock()
 		if a.p2p == nil {
@@ -186,7 +227,7 @@ func (a *agent) handleP2P(m *wa.Msg) {
 		a.mu.Lock()
 		s := a.p2p[m.ID]
 		a.mu.Unlock()
-		if s != nil {
+		if s != nil && !s.relayOnly {
 			s.touch()
 			select {
 			case s.cands <- wa.DecodeCands([]byte(m.D)):
@@ -245,6 +286,28 @@ func (a *agent) p2pRun(id string, req p2pReq, s *p2pSess) {
 	defer s.opMu.Unlock()
 	s.touch()
 	defer s.touch()
+
+	if s.relayOnly {
+		// The controller confirmed endpoint identity before asking for relay.
+		// Do not collect candidates, emit cand, wait for peer candidates or punch:
+		// wait only for the ticket-bearing relay request.
+		var rreq relayReq
+		select {
+		case rreq = <-s.relayCh:
+		case <-time.After(12 * time.Second):
+			a.p2pFailSess(id, s, "relay-wait-timeout")
+			a.removeSession(id, s)
+			return
+		}
+		if !a.joinRelaySession(id, s, rreq) {
+			a.removeSession(id, s)
+			return
+		}
+		if !a.runP2POp(id, req, s) {
+			a.removeSession(id, s)
+		}
+		return
+	}
 
 	cands := s.p.Cands(a.stunServer())
 	a.send(&wa.Msg{T: "p2p", ID: id, Cmd: "cand", D: string(wa.EncodeCands(cands))})

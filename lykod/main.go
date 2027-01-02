@@ -618,7 +618,11 @@ func (a *agent) handle(m *wa.Msg) {
 		onAgentShutdown()
 		os.Exit(0)
 	case "ping":
-		a.send(&wa.Msg{T: "pong", ID: m.ID})
+		reply := &wa.Msg{T: "pong", ID: m.ID}
+		if m.State == wa.P2PRelayOnlyProbe {
+			reply.State = wa.P2PRelayOnlyCapability
+		}
+		a.send(reply)
 	case "hello_ack":
 		// 服务端分配的最终 ID：正常情况下就是自己报的 id；若该 id 已被另一份实例占用，
 		// 会被改名为 <id>-2 / <id>-3 …，这里记下来，重连时沿用。
