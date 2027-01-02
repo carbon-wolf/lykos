@@ -44,5 +44,7 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Loopback WSS file receipts (Windows)
         run: go test -race -tags integration -count=1 -run '^TestFieldR0bWSS$' ./lyko
+      - name: Strict registry revocation and restart (Windows)
+        run: go test -race -tags integration -count=1 -run '^TestN2aRegistryWSS$' ./lykohub
       - name: Build (all packages)
         run: go build ./...

@@ -56,7 +56,9 @@ func (r *replState) cmdKeys() {
 	_ = json.Unmarshal([]byte(m.D), &keys)
 	labels := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if k.Role == "agent" && k.Label != "" && k.Label != "static" {
+		if strings.HasPrefix(k.Prefix, "k_") && strings.HasPrefix(k.Where, "s_") {
+			labels = append(labels, k.Prefix)
+		} else if k.Role == "agent" && k.Label != "" && k.Label != "static" {
 			labels = append(labels, k.Label)
 		}
 	}
@@ -89,12 +91,14 @@ func (r *replState) cmdRevoke(target string) revokeOutcome {
 		printReplError("revoke:", safe)
 		return revokeOutcome{code: exitFailed, errText: safe}
 	}
-	printRevokeResult(target, m.Code)
+	printRevokeReceipt(target, m)
 	var keys []keyInfo
 	_ = json.Unmarshal([]byte(m.D), &keys)
 	labels := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if k.Role == "agent" && k.Label != "" && k.Label != "static" {
+		if strings.HasPrefix(k.Prefix, "k_") && strings.HasPrefix(k.Where, "s_") {
+			labels = append(labels, k.Prefix)
+		} else if k.Role == "agent" && k.Label != "" && k.Label != "static" {
 			labels = append(labels, k.Label)
 		}
 	}

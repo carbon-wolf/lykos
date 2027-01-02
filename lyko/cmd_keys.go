@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	wa "github.com/carbon-wolf/lykos/common"
@@ -77,16 +78,21 @@ func runRevoke(o *options, jsonOut bool, target string) (int, string) {
 	}
 	keys := []keyInfo{}
 	_ = json.Unmarshal([]byte(m.D), &keys)
+	var status *registryRevokeStatus
+	if m.State == wa.RegistryRevoked {
+		status = &registryRevokeStatus{Persisted: true, HubDenied: true, NodeCleanup: "unknown"}
+	}
 	if jsonOut {
 		out := struct {
-			OK      bool      `json:"ok"`
-			Removed int       `json:"removed,omitempty"`
-			Count   int       `json:"count"`
-			Keys    []keyInfo `json:"keys"`
-		}{OK: true, Removed: m.Code, Count: len(keys), Keys: keys}
+			OK       bool                  `json:"ok"`
+			Removed  int                   `json:"removed,omitempty"`
+			Count    int                   `json:"count"`
+			Keys     []keyInfo             `json:"keys"`
+			Registry *registryRevokeStatus `json:"registry,omitempty"`
+		}{OK: true, Removed: m.Code, Count: len(keys), Keys: keys, Registry: status}
 		emit(out)
 	} else {
-		printRevokeResult(target, m.Code)
+		printRevokeReceipt(target, m)
 		printKeysTable(keys)
 	}
 	return exitOK, ""
@@ -104,8 +110,26 @@ func printRevokeResult(target string, removed int) {
 }
 
 func printKeysTable(keys []keyInfo) {
-	fmt.Printf("%-10s %-8s %-20s %s\n", "PREFIX", "ROLE", "LABEL", "WHERE")
+	if len(keys) > 0 && strings.HasPrefix(keys[0].Prefix, "k_") {
+		fmt.Printf("%-28s %-8s %-20s %s\n", "CREDENTIAL ID", "PURPOSE", "LABEL", "SUBJECT ID")
+	} else {
+		fmt.Printf("%-10s %-8s %-20s %s\n", "PREFIX", "ROLE", "LABEL", "WHERE")
+	}
 	for _, k := range keys {
 		fmt.Printf("%-10s %-8s %-20s %s\n", k.Prefix, k.Role, k.Label, k.Where)
 	}
+}
+
+type registryRevokeStatus struct {
+	Persisted   bool   `json:"persisted"`
+	HubDenied   bool   `json:"hubDenied"`
+	NodeCleanup string `json:"nodeCleanup"`
+}
+
+func printRevokeReceipt(target string, m *wa.Msg) {
+	if m.State == wa.RegistryRevoked {
+		fmt.Printf("revoke: %s persisted, hub access denied, node cleanup unknown (removed %d)\n", revokeDisplayTarget(target), m.Code)
+		return
+	}
+	printRevokeResult(target, m.Code)
 }

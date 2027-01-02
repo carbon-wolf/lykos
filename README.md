@@ -64,6 +64,8 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o lykod.exe ./lyk
 
 ## 快速配置
 
+需要独立设备凭据、静态分组、按节点授权和在线吊销时，请先看[严格注册表 v1](docs/REGISTRY.md)。该模式需显式配置，支持受限的诊断、单文件读取和同步命令。下文使用兼容模式。两种凭据配置不能混用。
+
 源码中不包含任何硬编码凭据或服务器地址，全部通过配置文件、环境变量或命令行参数注入。
 
 ### 1. 启动 `lykohub`

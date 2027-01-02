@@ -42,11 +42,12 @@ import (
 //     变更导致的重新连接，不因后续吊销被强制踢出（重连后使用新快照）。
 
 type keyEntry struct {
-	key    []byte
-	hexStr string // 规范小写 hex 文本（前缀用于展示/吊销匹配）
-	role   string
-	label  string
-	static bool
+	revision uint64
+	key      []byte
+	hexStr   string // 规范小写 hex 文本（前缀用于展示/吊销匹配）
+	role     string
+	label    string
+	static   bool
 }
 
 type keyInfo struct {
@@ -57,6 +58,7 @@ type keyInfo struct {
 }
 
 type tokenChecker struct {
+	reg    *registry
 	static []keyEntry
 	file   string
 
@@ -567,7 +569,13 @@ func (t *tokenChecker) verifyEntry(tok string, reqRole string, now time.Time) (k
 	}
 	var matched keyEntry
 	found := false
-	for _, e := range t.currentEntries() {
+	var entries []keyEntry
+	if t.reg != nil {
+		entries = t.reg.entries(nowu)
+	} else {
+		entries = t.currentEntries()
+	}
+	for _, e := range entries {
 		roleOK := e.role == "both" || e.role == reqRole || (reqRole == "ctrl" && e.role == "ctrl-ro")
 		if !roleOK {
 			continue

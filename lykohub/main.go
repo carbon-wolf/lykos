@@ -29,6 +29,10 @@ var upgrader = websocket.Upgrader{
 // ---------- 路由 ----------
 
 type peer struct {
+	writeFence  sync.RWMutex
+	lease       *accessLease
+	ownerHub    *hub
+	guarded     chan guardedFrame
 	getCancel   bool // negotiated during hello, immutable after registration
 	conn        *websocket.Conn
 	role        string
@@ -44,8 +48,11 @@ type peer struct {
 	closeOnce   sync.Once
 }
 
+func makePeer(c *websocket.Conn) *peer {
+	return &peer{conn: c, out: make(chan []byte, 2048), done: make(chan struct{})}
+}
 func newPeer(c *websocket.Conn) *peer {
-	p := &peer{conn: c, out: make(chan []byte, 2048), done: make(chan struct{})}
+	p := makePeer(c)
 	go p.writeLoop()
 	return p
 }
@@ -88,19 +95,28 @@ const maxPeerQueuedBytes = 32 << 20
 
 // Encoded snapshots are immutable and may be shared by many peers. Charge
 // every recipient for its own backlog, regardless of the frame count.
-func (p *peer) enqueue(b []byte) error {
-	if p.closed.Load() {
+func (p *peer) enqueue(b []byte) error { return p.enqueueFrom(nil, b) }
+func (p *peer) enqueueFrom(source *peer, b []byte) error {
+	if !p.live() || source != nil && !source.live() {
 		return errors.New("peer closed")
 	}
 	size := int64(len(b))
 	if p.queuedBytes.Add(size) <= maxPeerQueuedBytes {
-		select {
-		case <-p.done:
-			p.queuedBytes.Add(-size)
-			return errors.New("peer closed")
-		case p.out <- b:
-			return nil
-		default:
+		if p.guarded != nil {
+			select {
+			case p.guarded <- guardedFrame{data: b, source: source}:
+				return nil
+			default:
+			}
+		} else {
+			select {
+			case <-p.done:
+				p.queuedBytes.Add(-size)
+				return errors.New("peer closed")
+			case p.out <- b:
+				return nil
+			default:
+			}
 		}
 	}
 	p.queuedBytes.Add(-size)
@@ -152,6 +168,8 @@ var (
 // agentChild，控制端侧看到 hub 令牌 token=internalID）；hub 在回包时恢复 clientID。
 // 内部 ID 永不复用，因此路由释放后旧操作迟到的回包不会命中复用同名 clientID 的新路由。
 type routeEntry struct {
+	execPeer    *peer // strict mode only, original node for best-effort cleanup
+	operation   string
 	getPeer     *peer // only live, cancellable WSS file reads
 	key         routeKey
 	internalID  string
@@ -429,6 +447,10 @@ func (h *hub) removeRouteLocked(key routeKey) {
 	// 反向监听父路由被隐式移除（TTL/配额淘汰/控制端断线/子连接异常）时，同样通知节点
 	// 关闭监听 socket（显式 pf rstop 已转发给节点，finishCtrlMsgLocked 会先清掉 pfListen
 	// 以避免重复通知）。
+	if e.execPeer != nil && h.agents[e.agentID] == e.execPeer {
+		h.queuePFNotifyLocked(e, &wa.Msg{T: "kill", ID: e.wireID()})
+		e.execPeer = nil
+	}
 	if e.getPeer != nil && h.agents[e.agentID] == e.getPeer {
 		h.queuePFNotifyLocked(e, &wa.Msg{T: wa.GetCancel, ID: e.wireID()})
 		e.getPeer = nil
@@ -587,6 +609,9 @@ func (h *hub) claimLocked(p *peer, m *wa.Msg, clientID string) (*routeClaim, err
 		}
 	}
 	if internalID, ok := h.clientIndex[routeKey{agent: m.Agent, id: clientID}]; ok {
+		if p.lease != nil {
+			return nil, errRouteConflict
+		}
 		e := h.routes[routeKey{agent: m.Agent, id: internalID}]
 		if e != nil && now.Before(e.expires) {
 			if e.peer != p {
@@ -797,6 +822,7 @@ func (h *hub) finishAgentMsg(e *routeEntry, m *wa.Msg) {
 		e.shellPeer = nil // terminal receipt
 		remove = e.kind == kindShell
 	case "exit":
+		e.execPeer = nil
 		// 上传/下载流等待的是 fend/err 终态，不能被 exit 提前释放。
 		remove = e.kind == kindStream && e.stream == streamExec
 	case "fend":
@@ -813,6 +839,7 @@ func (h *hub) finishAgentMsg(e *routeEntry, m *wa.Msg) {
 	case "pfend":
 		remove = (m.Cmd == "eof" || m.Cmd == "rst") && (e.kind == kindChild || e.kind == kindPF)
 	case "err":
+		e.execPeer = nil
 		e.getPeer = nil
 		remove = true // err 已投递给属主本人，任何类型路由都可回收
 	}
@@ -845,6 +872,10 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 	h.mu.Lock()
 	h.ensureRoutesLocked()
 	tgt := h.agents[m.Agent]
+	if p.lease != nil && (!p.live() || !p.lease.allowsMessage(m) || !tgt.live() || m.T == "get" && !tgt.getCancel) {
+		h.mu.Unlock()
+		return errors.New(registryDenied)
+	}
 	if tgt == nil {
 		h.mu.Unlock()
 		return errors.New("agent offline")
@@ -868,6 +899,12 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 		return tgt.send(m)
 	}
 	e := c.entry
+	if p.lease != nil {
+		e.operation = m.T
+		if m.T == "exec" {
+			e.execPeer = tgt
+		}
+	}
 	out := *m
 	out.ID = e.wireID()
 	entryKey := e.key
@@ -889,11 +926,12 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 		out.State = t2
 	}
 
-	serr := tgt.send(&out)
+	serr := tgt.sendFrom(p, &out)
 	if serr != nil {
 		h.mu.Lock()
 		if h.routes[entryKey] == e {
 			if c.created {
+				e.execPeer = nil
 				e.getPeer = nil
 				e.shellPeer = nil // start was not enqueued
 				h.removeRouteLocked(entryKey)
@@ -1075,6 +1113,10 @@ func (h *hub) addAgent(p *peer, base string, info wa.AgentInfo) string {
 	defer h.agentPublish.Unlock()
 	h.mu.Lock()
 	id := base
+	if p.lease != nil && (!p.live() || base != p.lease.subject || h.agents[base] != nil) {
+		h.mu.Unlock()
+		return ""
+	}
 	for i := 2; ; i++ {
 		if _, ok := h.agents[id]; !ok {
 			break
@@ -1098,7 +1140,9 @@ func (h *hub) getAgent(id string) *peer {
 
 func (h *hub) addCtrl(p *peer) {
 	h.mu.Lock()
-	h.ctrls[p] = true
+	if p.lease == nil || p.live() {
+		h.ctrls[p] = true
+	}
 	h.mu.Unlock()
 }
 
@@ -1136,7 +1180,9 @@ func (h *hub) agentList() []wa.AgentInfo {
 	defer h.mu.Unlock()
 	out := make([]wa.AgentInfo, 0, len(h.agents))
 	for _, p := range h.agents {
-		out = append(out, p.info)
+		if p.lease == nil || p.live() {
+			out = append(out, p.info)
+		}
 	}
 	return out
 }
@@ -1144,7 +1190,7 @@ func (h *hub) agentList() []wa.AgentInfo {
 func (h *hub) sendAgentSnapshot(p *peer) {
 	h.agentPublish.Lock()
 	defer h.agentPublish.Unlock()
-	_ = p.send(&wa.Msg{T: "agents", List: h.agentList()})
+	_ = p.send(&wa.Msg{T: "agents", List: p.visibleAgents(h.agentList())})
 }
 
 // Caller holds agentPublish. Encode once outside the routing mutex.
@@ -1158,8 +1204,16 @@ func (h *hub) broadcastAgents() {
 	if len(cp) == 0 {
 		return
 	}
-	b := wa.EncodeMsg(&wa.Msg{T: "agents", List: h.agentList()})
+	list := h.agentList()
+	var b []byte
 	for _, p := range cp {
+		if p.lease != nil {
+			_ = p.send(&wa.Msg{T: "agents", List: p.visibleAgents(list)})
+			continue
+		}
+		if b == nil {
+			b = wa.EncodeMsg(&wa.Msg{T: "agents", List: list})
+		}
 		_ = p.enqueue(b)
 	}
 }
@@ -1194,7 +1248,15 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 	// 来源只按实际 TCP 对端判定；X-Real-IP/X-Forwarded-For 未经受信代理核实，
 	// 不参与白名单判定、审计或日志（见 access.go）。
 	clientIP, ipErr := peerClientIP(r.RemoteAddr)
+	var reg *registry
+	if h.auth != nil {
+		reg = h.auth.reg
+	}
 	reqRole := r.Header.Get("X-CT-Role")
+	if reg != nil && reqRole != "ctrl" && reqRole != "agent" {
+		h.rejectAuth(w, http.StatusUnauthorized, "", clientIP, "unauthorized", "bad role")
+		return
+	}
 	if reqRole != "ctrl" {
 		reqRole = "agent"
 	}
@@ -1222,7 +1284,17 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.untrackConn(c)
 	c.SetReadLimit(wa.MaxWSMessage) // 单帧上限 2MB，防止认证后的超大消息打爆内存
-	p := newPeer(c)
+	p := makePeer(c)
+	if reg != nil {
+		if !reg.attach(h, p, keyEnt) {
+			p.close()
+			return
+		}
+		defer reg.detach(p)
+		go p.writeGuarded()
+	} else {
+		go p.writeLoop()
+	}
 	p.keyLabel = keyEnt.label
 	p.readOnly = keyEnt.role == "ctrl-ro"
 	p.clientIP = clientIP
@@ -1251,6 +1323,9 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		p.role = "agent"
 		p.getCancel = first.State == wa.GetCancelCapability
 		base := first.ID
+		if reg != nil && base != p.lease.subject {
+			return
+		}
 		if base == "" {
 			base = first.Host
 		}
@@ -1260,6 +1335,9 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			ElevationType: first.ElevType, Since: time.Now().Unix(),
 		}
 		id := h.addAgent(p, base, info)
+		if reg != nil && id == "" {
+			return
+		}
 		if id != base {
 			log.Printf("agent id %q already online; registered this connection as %q", base, id)
 		}
@@ -1274,12 +1352,18 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			m.Agent = p.id
+			if reg != nil && (!p.live() || m.T == "pf") {
+				continue
+			}
 			if m.T == "pf" && m.Cmd == "rconn" {
 				h.handlePFRconn(p, m)
 				continue
 			}
 			h.mu.Lock()
 			entry := h.lookupAgentRouteLocked(p.id, m)
+			if reg != nil && entry != nil && (h.agents[p.id] != p || !entry.peer.live() || !entry.peer.lease.allows(p.id, entry.operation) || !allowedReply(entry.operation, m.T)) {
+				entry = nil
+			}
 			h.mu.Unlock()
 			if entry == nil {
 				h.flushPfResets()
@@ -1288,7 +1372,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			}
 			wire := m.ID
 			m.ID = entry.clientID
-			serr := entry.peer.send(m)
+			serr := entry.peer.sendFrom(p, m)
 			h.finishAgentMsg(entry, m)
 			if serr != nil {
 				log.Printf("route agent %s msg %s id %q to ctrl %q failed: %v", p.id, m.T, entry.clientID, entry.peer.keyLabel, serr)
@@ -1310,6 +1394,28 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			}
 			if m == nil {
 				continue
+			}
+			if reg != nil {
+				reg.refresh()
+				if !p.live() {
+					return
+				}
+				switch m.T {
+				case "list", "ctrl":
+				case "kill":
+					if !h.cancelOwned(p, m) {
+						h.denyRegistry(p, m)
+					}
+					continue
+				case "keys", "revoke":
+					reg.manage(h, p, m)
+					continue
+				default:
+					if !p.lease.allowsMessage(m) {
+						h.denyRegistry(p, m)
+						continue
+					}
+				}
 			}
 			if p.readOnly && ctrlMsgMutating(m) {
 				h.audit.Log(hubAuditEntry{
@@ -1389,6 +1495,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	registryOpts := registryOptions(flag.CommandLine)
 	addr := flag.String("addr", "127.0.0.1:8082", "listen address")
 	authHex := flag.String("auth", "", "comma separated hex HMAC key(s) for ctrl role (empty disables static key)")
 	keysFile := flag.String("keysfile", "/etc/lykohub/keys", "per-target key registry: '<hexkey> <role> <label>' per line")
@@ -1409,13 +1516,28 @@ func main() {
 	if *maxAgentsFlag < 0 || *maxCtrlsFlag < 0 {
 		log.Fatal("max-agents and max-ctrls must be >= 0")
 	}
-	allowExplicit := false
+	allowExplicit, legacyExplicit := false, false
 	flag.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "registry") && registryOpts.path == "" {
+			log.Fatal("explicit registry flag requires -registry path")
+		}
+		if f.Name == "keysfile" || f.Name == "auth" {
+			legacyExplicit = true
+		}
 		if f.Name == "allowfile" {
 			allowExplicit = true
 		}
 	})
 
+	if err := registryOpts.validate(legacyExplicit, *auditLog); err != nil {
+		log.Fatal(err)
+	}
+	if registryOpts.op != "" {
+		if err := registryOpts.run(os.Stdout, newHubAuditLogger(*auditLog)); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	relaySecret, rserr := loadRelaySecret(*relaySecretFlag)
 	if rserr != nil {
 		log.Fatalf("relay-secret: %v", rserr)
@@ -1448,6 +1570,16 @@ func main() {
 		}
 		tc.static = append(tc.static, e)
 	}
+	if registryOpts.path != "" {
+		reg, err := openRegistry(registryOpts.path, registryOpts.key)
+		if err != nil {
+			log.Fatal(err)
+		}
+		tc = &tokenChecker{reg: reg}
+		stop := make(chan struct{})
+		defer close(stop)
+		go reg.watch(stop)
+	}
 	h.auth = tc
 	var accessErr error
 	h.access, accessErr = resolveAccessPolicy(*allowFile, allowExplicit)
@@ -1464,7 +1596,11 @@ func main() {
 	if *stunAddr != "" {
 		stopRelay = startSTUN(*stunAddr, relaySecret)
 	}
-	log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.readFileEntriesFresh()), *keysFile)
+	if tc.reg == nil {
+		log.Printf("auth keys loaded: %d static(ctrl), %d from %s", len(tc.static), len(tc.readFileEntriesFresh()), *keysFile)
+	} else {
+		log.Print("strict registry enabled; legacy keys disabled")
+	}
 	if *tlsSelfSign && (*tlsCert != "" || *tlsKey != "") {
 		log.Fatal("-tls-selfsign cannot be combined with -tls-cert/-tls-key")
 	}
