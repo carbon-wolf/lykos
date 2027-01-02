@@ -252,7 +252,7 @@ func TestFieldR1TreeSharedBudgetControl(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		m := h.Next(t, "put upload handshake")
 		if i > 0 {
-			if m.T != "chtimes" || m.Path != "remote/tree\\a.txt" {
+			if m.T != "chtimes" || m.Path != "remote/tree/a.txt" {
 				t.Fatalf("expected chtimes after first upload before put request #%d, got %+v", i+1, m)
 			}
 			m = h.Next(t, "put upload handshake")

@@ -40,11 +40,30 @@ func resolveLocal(local, remote string) string {
 }
 
 func joinRemote(root, rel string) string {
-	rel = strings.ReplaceAll(rel, "/", "\\")
+	// Remote roots are not local paths: the controller may run on Windows while
+	// the node is Linux. Pick the separator from the supplied root instead of
+	// the controller OS. POSIX absolute/relative roots use '/', while Windows
+	// drive-letter/UNC/backslash roots keep the existing '\' behavior.
+	rel = strings.TrimLeft(strings.ReplaceAll(rel, "\\", "/"), "/")
+	sep := "/"
+	if !strings.HasPrefix(root, "/") &&
+		((len(root) >= 2 && root[1] == ':') || strings.Contains(root, "\\")) {
+		sep = "\\"
+	}
+	if sep == "\\" {
+		rel = strings.ReplaceAll(rel, "/", "\\")
+		root = strings.ReplaceAll(root, "/", "\\")
+		return strings.TrimRight(root, "\\") + "\\" + rel
+	}
+	absolute := strings.HasPrefix(root, "/")
+	root = strings.TrimRight(root, "/")
 	if root == "" {
+		if absolute {
+			return "/" + rel
+		}
 		return rel
 	}
-	return strings.TrimRight(root, "\\/") + "\\" + strings.TrimLeft(rel, "\\/")
+	return root + "/" + rel
 }
 
 // ---------- get / put ----------
