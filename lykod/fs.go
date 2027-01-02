@@ -989,7 +989,19 @@ func (a *agent) doLs(m *wa.Msg) {
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	// The hub drops the whole agent connection when one frame exceeds its read
+	// limit. Refuse an oversized listing here so this request alone reports a
+	// clear error instead of taking every route on the connection down with it.
+	if lsEncodingTooLarge(m.ID, p, entries) {
+		fail(fmt.Sprintf("ls: listing too large for one response frame (limit %d bytes); list subdirectories separately and do not rely on a truncated result", wa.MaxWSMessage))
+		return
+	}
 	a.send(&wa.Msg{T: "ls", ID: m.ID, Path: p, Entries: entries, OK: true, State: "complete"})
+}
+
+func lsEncodingTooLarge(id, path string, entries []wa.Entry) bool {
+	rep := &wa.Msg{T: "ls", ID: id, Path: path, Entries: entries, OK: true, State: "complete"}
+	return len(wa.EncodeMsg(rep)) > wa.MaxWSMessage
 }
 
 func (a *agent) doStat(m *wa.Msg) {
