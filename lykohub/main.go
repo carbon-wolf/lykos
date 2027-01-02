@@ -29,6 +29,10 @@ var upgrader = websocket.Upgrader{
 // ---------- 路由 ----------
 
 type peer struct {
+	managed     bool
+	work        map[string]*registryWork // node connection only, guarded by hub.mu
+	jobs        map[string]string        // job ID -> subject
+	completed   []string
 	writeFence  sync.RWMutex
 	lease       *accessLease
 	ownerHub    *hub
@@ -168,6 +172,7 @@ var (
 // agentChild，控制端侧看到 hub 令牌 token=internalID）；hub 在回包时恢复 clientID。
 // 内部 ID 永不复用，因此路由释放后旧操作迟到的回包不会命中复用同名 clientID 的新路由。
 type routeEntry struct {
+	jobID       string
 	execPeer    *peer // strict mode only, original node for best-effort cleanup
 	operation   string
 	getPeer     *peer // only live, cancellable WSS file reads
@@ -860,7 +865,7 @@ func (h *hub) forwardCtrlMsg(p *peer, m *wa.Msg) error {
 }
 
 func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
-	if m.T == wa.GetCancel {
+	if m.T == wa.GetCancel || m.T == wa.RegistryDone || m.T == "hello_ack" {
 		return errors.New("hub-only cleanup message")
 	}
 	if m.Agent == "" {
@@ -872,7 +877,7 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 	h.mu.Lock()
 	h.ensureRoutesLocked()
 	tgt := h.agents[m.Agent]
-	if p.lease != nil && (!p.live() || !p.lease.allowsMessage(m) || !tgt.live() || m.T == "get" && !tgt.getCancel) {
+	if p.lease != nil && (!p.live() || !p.lease.allowsMessage(m) || !tgt.live() || !tgt.canDispatch(p, m)) {
 		h.mu.Unlock()
 		return errors.New(registryDenied)
 	}
@@ -899,15 +904,14 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 		return tgt.send(m)
 	}
 	e := c.entry
-	if p.lease != nil {
-		e.operation = m.T
-		if m.T == "exec" {
-			e.execPeer = tgt
-		}
-	}
 	out := *m
 	out.ID = e.wireID()
 	entryKey := e.key
+	if p.lease != nil {
+		e.operation = m.T
+		h.mu.Unlock()
+		return h.dispatchStrict(p, tgt, e, &out)
+	}
 	if m.T == "get" && tgt.getCancel {
 		e.getPeer = tgt
 	}
@@ -1126,6 +1130,13 @@ func (h *hub) addAgent(p *peer, base string, info wa.AgentInfo) string {
 	p.id = id
 	info.ID = id
 	p.info = info
+	if p.managed {
+		// Negotiate the generation before publishing the node to any controller.
+		if err := p.send(&wa.Msg{T: "hello_ack", ID: id, OK: true, State: wa.RegistryWork}); err != nil {
+			h.mu.Unlock()
+			return ""
+		}
+	}
 	h.agents[id] = p
 	h.mu.Unlock()
 	h.broadcastAgents()
@@ -1322,6 +1333,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		}
 		p.role = "agent"
 		p.getCancel = first.State == wa.GetCancelCapability
+		p.managed = reg != nil && first.Msg == wa.RegistryWork
 		base := first.ID
 		if reg != nil && base != p.lease.subject {
 			return
@@ -1342,7 +1354,9 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			log.Printf("agent id %q already online; registered this connection as %q", base, id)
 		}
 		h.audit.Log(hubAuditEntry{Event: "agent_online", Role: "agent", Actor: p.keyLabel, ClientIP: p.clientIP, Agent: id, Summary: info.User + "@" + info.Host})
-		_ = p.send(&wa.Msg{T: "hello_ack", ID: id, OK: true})
+		if !p.managed {
+			_ = p.send(&wa.Msg{T: "hello_ack", ID: id, OK: true})
+		}
 		for {
 			m, err := p.recv(c)
 			if err != nil {
@@ -1355,13 +1369,17 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			if reg != nil && (!p.live() || m.T == "pf") {
 				continue
 			}
+			if p.managed && m.T == wa.RegistryDone {
+				h.workDone(p, m)
+				continue
+			}
 			if m.T == "pf" && m.Cmd == "rconn" {
 				h.handlePFRconn(p, m)
 				continue
 			}
 			h.mu.Lock()
 			entry := h.lookupAgentRouteLocked(p.id, m)
-			if reg != nil && entry != nil && (h.agents[p.id] != p || !entry.peer.live() || !entry.peer.lease.allows(p.id, entry.operation) || !allowedReply(entry.operation, m.T)) {
+			if reg != nil && entry != nil && (h.agents[p.id] != p || !entry.peer.live() || !entry.peer.lease.allows(p.id, entry.operation) || !allowedReply(entry.operation, m.T) || !p.jobReply(entry, m)) {
 				entry = nil
 			}
 			h.mu.Unlock()

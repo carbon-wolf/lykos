@@ -358,6 +358,7 @@ type upload struct {
 }
 
 type agent struct {
+	managed   *managedSession
 	gets      map[string]*getRun
 	conn      *websocket.Conn
 	mu        sync.Mutex
@@ -521,10 +522,16 @@ func (a *agent) handle(m *wa.Msg) {
 	}()
 	if a.readOnly && a.isMutating(m) {
 		a.send(&wa.Msg{T: "err", ID: m.ID, Msg: "agent is running in read-only mode"})
+		if a.managed != nil && (m.T == "exec" || m.T == "exec_async") {
+			a.send(&wa.Msg{T: wa.RegistryDone, ID: m.ID, Job: m.Job, OK: true})
+		}
 		return
 	}
 	if a.blocksShell(m) {
 		a.send(&wa.Msg{T: "err", ID: m.ID, Msg: "interactive shell is disabled on this agent (-no-shell / allowShell=false)"})
+		return
+	}
+	if a.managed != nil && a.managed.handle(a, m) {
 		return
 	}
 	switch m.T {
@@ -627,6 +634,9 @@ func (a *agent) handle(m *wa.Msg) {
 		}
 		a.send(reply)
 	case "hello_ack":
+		if m.Agent == "" && m.OK && m.ID == a.id && m.State == wa.RegistryWork {
+			a.managed = newManagedSession()
+		}
 		// 服务端分配的最终 ID：正常情况下就是自己报的 id；若该 id 已被另一份实例占用，
 		// 会被改名为 <id>-2 / <id>-3 …，这里记下来，重连时沿用。
 		if m.ID != "" {
@@ -766,6 +776,10 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 		// 由 agent 侧 75s 空闲 janitor 负责回收闲置 P2P 通道。
 		a.mu.Unlock()
 		// 断线后关闭全部上传句柄/解包管道并删除暂存文件，避免句柄、临时文件与协程残留。
+		if a.managed != nil {
+			a.managed.shutdown()
+			a.managed = nil
+		}
 		a.cleanupUploadsOnDisconnect()
 		for _, p := range consoles {
 			p.stop()
@@ -787,7 +801,7 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 	}()
 	st := tokenState()
 	a.send(&wa.Msg{
-		T: "hello", State: wa.GetCancelCapability, ID: a.id, Host: a.host, User: os.Getenv("USERNAME"), Arch: "amd64", Ver: a.terminalVersion(),
+		T: "hello", Msg: wa.RegistryWork, State: wa.GetCancelCapability, ID: a.id, Host: a.host, User: os.Getenv("USERNAME"), Arch: "amd64", Ver: a.terminalVersion(),
 		OK: st.Elevated, Integrity: st.Integrity, AdminGroup: st.AdminGroup, ElevType: st.ElevType,
 	})
 	for {

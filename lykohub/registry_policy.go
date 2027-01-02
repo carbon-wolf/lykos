@@ -163,7 +163,7 @@ func (d *registryData) validate() error {
 			return errors.New("empty action list")
 		}
 		for _, a := range g.Actions {
-			if !roleAllows(g.Role, a) {
+			if !roleAllows(g.Role, a) || a == wa.OwnJobs && !slices.Contains(g.Actions, "exec") {
 				return fmt.Errorf("invalid action on grant %d", i)
 			}
 		}
@@ -187,7 +187,7 @@ func roleAllows(role, op string) bool {
 		return role == wa.RoleObserver || role == wa.RoleReader || role == wa.RoleOperator
 	case "ls", "stat", "get":
 		return role == wa.RoleReader
-	case "exec":
+	case "exec", wa.OwnJobs:
 		return role == wa.RoleOperator
 	case "keys", "revoke":
 		return role == wa.RoleAdmin
@@ -247,6 +247,13 @@ func (l *accessLease) allows(node, op string) bool {
 		if op == "visible" && r.role != wa.RoleAdmin {
 			return true
 		}
+		switch op {
+		case "exec_async", "jobs", "job_poll", "job_kill":
+			if r.role == wa.RoleOperator && slices.Contains(r.actions, wa.OwnJobs) && slices.Contains(r.actions, "exec") {
+				return true
+			}
+			continue
+		}
 		if roleAllows(r.role, op) && (r.actions == nil || slices.Contains(r.actions, op)) {
 			return true
 		}
@@ -259,7 +266,7 @@ func (l *accessLease) allowsMessage(m *wa.Msg) bool {
 		return false
 	}
 	switch m.T {
-	case "ping", "sysinfo", "ls", "stat", "get", "exec":
+	case "ping", "sysinfo", "ls", "stat", "get", "exec", "exec_async", "jobs", "job_poll", "job_kill":
 		return l.allows(m.Agent, m.T)
 	default:
 		return false

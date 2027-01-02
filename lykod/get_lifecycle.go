@@ -15,12 +15,13 @@ import (
 // Capture the writer generation before the worker starts. A reconnect cannot
 // redirect queued bytes, late errors, or an old worker's completion.
 type getRun struct {
-	owner  *agent
-	id     string
-	hi, lo chan []byte
-	done   <-chan struct{}
-	ctx    context.Context
-	cancel context.CancelFunc
+	managed, closeFailed bool
+	owner                *agent
+	id                   string
+	hi, lo               chan []byte
+	done                 <-chan struct{}
+	ctx                  context.Context
+	cancel               context.CancelFunc
 }
 
 func (a *agent) beginGet(id, state string) *getRun {
@@ -32,7 +33,7 @@ func (a *agent) beginGet(id, state string) *getRun {
 	if a.gets == nil {
 		a.gets = make(map[string]*getRun)
 	}
-	r := &getRun{owner: a, id: id, hi: a.hiQ, lo: a.loQ, done: a.wDone}
+	r := &getRun{managed: a.managed != nil, owner: a, id: id, hi: a.hiQ, lo: a.loQ, done: a.wDone}
 	if raw, ok := strings.CutPrefix(state, wa.GetBudgetPrefix); ok {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d <= 0 {
@@ -70,6 +71,12 @@ func (r *getRun) release() {
 		delete(r.owner.gets, r.id)
 	}
 	r.owner.mu.Unlock()
+	if r.managed {
+		select {
+		case <-r.done:
+		case r.hi <- wa.EncodeMsg(&wa.Msg{T: wa.RegistryDone, ID: r.id, OK: !r.closeFailed}):
+		}
+	}
 }
 
 func (r *getRun) stopped() bool {
@@ -129,6 +136,9 @@ func (a *agent) doGet(m *wa.Msg) {
 	r := a.beginGet(m.ID, m.State)
 	if r == nil {
 		a.send(&wa.Msg{T: "err", ID: m.ID, Msg: "invalid or duplicate download"})
+		if a.managed != nil {
+			a.send(&wa.Msg{T: wa.RegistryDone, ID: m.ID})
+		}
 		return
 	}
 	go func() {

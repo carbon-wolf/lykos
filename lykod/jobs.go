@@ -659,6 +659,10 @@ func (a *agent) doJobPoll(m *wa.Msg) {
 		a.send(&wa.Msg{T: "err", ID: m.ID, Msg: "e12"})
 		return
 	}
+	a.sendJobPage(m, j)
+}
+
+func (a *agent) sendJobPage(m *wa.Msg, j *job) {
 	outOff, errOff := m.Offset, m.Size
 	if outOff < 0 {
 		outOff = 0

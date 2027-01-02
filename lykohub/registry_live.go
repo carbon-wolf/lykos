@@ -82,6 +82,13 @@ func (r *registry) reconcileLocked(now int64) {
 		p.close()
 		retired = append(retired, p)
 	}
+	// Fence all sources first. A late dispatch cannot insert a job
+	// behind the scan for an already-revoked owner.
+	for p := range r.sessions {
+		if p.lease.purpose == "agent" {
+			r.reconcileJobsLocked(p, now)
+		}
+	}
 	// Fence every affected peer before waiting on any one slow destination.
 	for _, p := range retired {
 		p.drainWrites()
@@ -135,10 +142,14 @@ func (p *peer) writeGuarded() {
 func (p *peer) writeFrame(frame guardedFrame) error {
 	if src := frame.source; src != nil {
 		src.writeFence.RLock()
-		defer src.writeFence.RUnlock()
 		if !src.live() {
+			src.writeFence.RUnlock()
+			if p.managed {
+				p.discardWork(frame.data)
+			}
 			return nil
 		}
+		defer src.writeFence.RUnlock()
 	}
 	if err := p.conn.SetWriteDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		return err
@@ -209,8 +220,14 @@ func (h *hub) denyRegistry(p *peer, m *wa.Msg) {
 }
 
 func (r *registry) manage(h *hub, p *peer, m *wa.Msg) {
+	var reply func()
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer func() {
+		r.mu.Unlock()
+		if reply != nil {
+			reply()
+		}
+	}()
 	if r.blocked || !p.live() || !r.sessions[p] || m.ID == "" {
 		h.denyRegistry(p, m)
 		return
@@ -245,6 +262,7 @@ func (r *registry) manage(h *hub, p *peer, m *wa.Msg) {
 		h.denyRegistry(p, m)
 		return
 	}
+	var pending []<-chan bool
 	removed := 0
 	if target.State == "active" {
 		d := *r.data
@@ -257,6 +275,7 @@ func (r *registry) manage(h *hub, p *peer, m *wa.Msg) {
 				other.close()
 			}
 		}
+		pending = h.pendingCleanup(target.ID)
 		if err := r.save(&d); err != nil {
 			r.blocked = true
 			log.Printf("registry commit failed; denying access until recovery: %v", err)
@@ -267,8 +286,16 @@ func (r *registry) manage(h *hub, p *peer, m *wa.Msg) {
 		removed = 1
 	}
 	r.reconcileLocked(time.Now().Unix())
-	h.audit.Log(hubAuditEntry{Event: "registry_revoke", Actor: p.keyLabel, Agent: target.ID, Role: wa.RoleAdmin, Action: "revoke", ReqID: m.ID, Reason: "admin request", Summary: fmt.Sprintf("revision=%d persisted=true hubDenied=true nodeCleanup=unknown removed=%d", r.data.Revision, removed)})
-	_ = p.send(&wa.Msg{T: "keys", ID: m.ID, OK: true, Code: removed, D: r.keysLocked(p), State: wa.RegistryRevoked})
+	revision, keys := r.data.Revision, r.keysLocked(p)
+	reply = func() {
+		state := cleanupReceipt(pending)
+		cleanup := "unknown"
+		if state == wa.RegistryConfirmed {
+			cleanup = "confirmed"
+		}
+		h.audit.Log(hubAuditEntry{Event: "registry_revoke", Actor: p.keyLabel, Agent: target.ID, Role: wa.RoleAdmin, Action: "revoke", ReqID: m.ID, Reason: "admin request", Summary: fmt.Sprintf("revision=%d persisted=true hubDenied=true nodeCleanup=%s removed=%d", revision, cleanup, removed)})
+		_ = p.send(&wa.Msg{T: "keys", ID: m.ID, OK: true, Code: removed, D: keys, State: state})
+	}
 }
 
 func (d *registryData) retire(id string, subject bool) error {
@@ -296,6 +323,12 @@ func allowedReply(op, typ string) bool {
 		return true
 	}
 	switch op {
+	case "exec_async", "job_kill":
+		return typ == "job"
+	case "job_poll":
+		return typ == "job_data"
+	case "jobs":
+		return typ == "jobs"
 	case "ping":
 		return typ == "pong"
 	case "sysinfo", "ls", "stat":

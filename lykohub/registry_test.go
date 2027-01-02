@@ -113,7 +113,7 @@ func n2Setup(t *testing.T) *n2Lab {
 func (l *n2Lab) node(t *testing.T, k credential) *wsClient {
 	t.Helper()
 	c := dialClient(t, l.env.srv.URL, "agent", k.Secret)
-	c.send(&wa.Msg{T: "hello", ID: k.Subject, State: wa.GetCancelCapability})
+	c.send(&wa.Msg{T: "hello", ID: k.Subject, State: wa.GetCancelCapability, Msg: wa.RegistryWork})
 	if m := c.nextType("hello_ack", time.Second); m == nil || m.ID != k.Subject {
 		t.Fatal("missing bound node")
 	}

@@ -74,9 +74,9 @@ func TestN2aRegistryWSS(t *testing.T) {
 	read := func(name string) []byte { b, _ := os.ReadFile(path(name)); return b }
 	run("init")
 	var secrets []string
-	issue := func(name, kind string) credential {
+	issue := func(name, kind string, extra ...string) credential {
 		var result credential
-		raw := run("issue", "-purpose", kind, "-ttl", "1h", "-credential-out", path(name))
+		raw := run("issue", append([]string{"-purpose", kind, "-ttl", "1h", "-credential-out", path(name)}, extra...)...)
 		if json.Unmarshal(raw, &result) != nil || !validPublicID(result.ID, "k_") {
 			t.Fatal("invalid public receipt")
 		}
@@ -97,6 +97,10 @@ func TestN2aRegistryWSS(t *testing.T) {
 	agent := issue("node", "agent")
 	ctrl := issue("observer", "ctrl")
 	admin := issue("admin", "ctrl")
+	worker := issue("worker", "agent")
+	operator := issue("operator", "ctrl")
+	rotated := issue("rotated", "ctrl", "-subject", operator.Subject)
+	outsider := issue("outsider", "ctrl")
 	var data registryData
 	if json.Unmarshal(run("show"), &data) != nil {
 		t.Fatal("show")
@@ -105,6 +109,9 @@ func TestN2aRegistryWSS(t *testing.T) {
 		{Credential: ctrl.ID, Role: "observer", Groups: []string{"fleet"}},
 		{Credential: admin.ID, Role: "admin", All: true},
 	}}
+	for _, key := range []credential{operator, rotated, outsider} {
+		policy.Grants = append(policy.Grants, grant{Credential: key.ID, Role: "operator", Nodes: []string{worker.Subject}, Actions: []string{"exec", "own_jobs"}})
+	}
 	b, _ := json.Marshal(policy)
 	if err = os.WriteFile(path("policy"), b, 0600); err != nil {
 		t.Fatal(err)
@@ -153,6 +160,44 @@ func TestN2aRegistryWSS(t *testing.T) {
 	if _, err = client("observer", "nodes"); err == nil {
 		t.Fatal("re-admitted revoked controller")
 	}
+	stopWorker := start(cmd("lykod", "-config", path("worker")))
+	for until := time.Now().Add(8 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		nodes, err := client("operator", "nodes")
+		if err == nil && bytes.Contains(nodes, []byte(worker.Subject)) {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("worker not online")
+		}
+	}
+	if out, err := client("operator", "exec", "-y", "-a", worker.Subject, "echo receipt-test"); err != nil || !bytes.Contains(out, []byte("receipt-test")) {
+		t.Fatalf("strict sync exec: %v", err)
+	}
+	raw, err := client("operator", "exec", "--async", "-y", "-a", worker.Subject, "ping -n 30 127.0.0.1")
+	var task struct{ Job string }
+	if err != nil || json.Unmarshal(raw, &task) != nil || !validPublicID(task.Job, "j_") {
+		t.Fatalf("start async: %v", err)
+	}
+	if out, err := client("outsider", "jobs", "-a", worker.Subject); err != nil || bytes.Contains(out, []byte(task.Job)) {
+		t.Fatal("cross-subject list")
+	}
+	if _, err := client("outsider", "joblog", "-a", worker.Subject, task.Job); err == nil {
+		t.Fatal("cross-subject log")
+	}
+	if out, err := client("rotated", "joblog", "-a", worker.Subject, task.Job); err != nil || !bytes.Contains(out, []byte("running")) {
+		t.Fatalf("rotated job access: %v", err)
+	}
+	receipt, err = client("admin", "-y", "revoke", operator.ID)
+	if err != nil || !bytes.Contains(receipt, []byte("confirmed")) {
+		t.Fatalf("unconfirmed cleanup: %v", err)
+	}
+	if out, err := client("rotated", "jobs", "-a", worker.Subject); err != nil || !bytes.Contains(out, []byte(task.Job)) || !bytes.Contains(out, []byte("killed")) {
+		t.Fatal("missing terminal task after rotation")
+	}
+	if _, err := client("operator", "jobs", "-a", worker.Subject); err == nil {
+		t.Fatal("revoked issuer still authenticated")
+	}
+	stopWorker()
 	stopNode()
 	stop()
 	server()

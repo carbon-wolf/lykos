@@ -186,11 +186,13 @@ func (r *getRun) serveGet(id, p string, off int64, rate int, f getSource) {
 			return nil
 		}
 		closed = true
-		return f.Close()
+		err := f.Close()
+		r.closeFailed = err != nil
+		return err
 	}
 	defer func() {
 		if !closed {
-			_ = f.Close()
+			_ = closeSource()
 		}
 	}()
 	fail := func(msg string) { r.send(&wa.Msg{T: "err", ID: id, Msg: msg}) }

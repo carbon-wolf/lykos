@@ -79,8 +79,8 @@ func runRevoke(o *options, jsonOut bool, target string) (int, string) {
 	keys := []keyInfo{}
 	_ = json.Unmarshal([]byte(m.D), &keys)
 	var status *registryRevokeStatus
-	if m.State == wa.RegistryRevoked {
-		status = &registryRevokeStatus{Persisted: true, HubDenied: true, NodeCleanup: "unknown"}
+	if cleanup := registryCleanup(m); cleanup != "" {
+		status = &registryRevokeStatus{Persisted: true, HubDenied: true, NodeCleanup: cleanup}
 	}
 	if jsonOut {
 		out := struct {
@@ -126,9 +126,19 @@ type registryRevokeStatus struct {
 	NodeCleanup string `json:"nodeCleanup"`
 }
 
+func registryCleanup(m *wa.Msg) string {
+	switch m.State {
+	case wa.RegistryRevoked:
+		return "unknown"
+	case wa.RegistryConfirmed:
+		return "confirmed"
+	}
+	return ""
+}
+
 func printRevokeReceipt(target string, m *wa.Msg) {
-	if m.State == wa.RegistryRevoked {
-		fmt.Printf("revoke: %s persisted, hub access denied, node cleanup unknown (removed %d)\n", revokeDisplayTarget(target), m.Code)
+	if cleanup := registryCleanup(m); cleanup != "" {
+		fmt.Printf("revoke: %s persisted, hub access denied, node cleanup %s (removed %d)\n", revokeDisplayTarget(target), cleanup, m.Code)
 		return
 	}
 	printRevokeResult(target, m.Code)
