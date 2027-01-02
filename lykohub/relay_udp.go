@@ -161,32 +161,48 @@ func (r *udpRelay) gcLoop() {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
 	for range t.C {
-		now := r.clock()
-		r.mu.Lock()
-		for id, rm := range r.rooms {
-			idle := now.Sub(rm.last)
-			if idle > 90*time.Second || now.Sub(rm.created) > 30*time.Minute ||
-				(rm.a == nil || rm.b == nil) && now.Sub(rm.created) > 40*time.Second {
-				r.dropRoomLocked(rm)
-				delete(r.rooms, id)
-			}
-		}
-		for ip, b := range r.rl {
-			if now.Sub(b.ts) > 2*time.Minute {
-				delete(r.rl, ip)
-			}
-		}
-		r.mu.Unlock()
+		r.sweepRooms()
 	}
 }
 
+const relayRoomLifetime = 30 * time.Minute
+
+func (r *udpRelay) sweepRooms() {
+	now := r.clock()
+	r.mu.Lock()
+	for id, rm := range r.rooms {
+		idle := now.Sub(rm.last)
+		if idle > 90*time.Second || now.Sub(rm.created) >= relayRoomLifetime ||
+			(rm.a == nil || rm.b == nil) && now.Sub(rm.created) > 40*time.Second {
+			r.dropRoomLocked(rm)
+			delete(r.rooms, id)
+		}
+	}
+	for ip, b := range r.rl {
+		if now.Sub(b.ts) > 2*time.Minute {
+			delete(r.rl, ip)
+		}
+	}
+	r.mu.Unlock()
+}
+
 func (r *udpRelay) dropRoomLocked(rm *udpRoom) {
-	if rm.a != nil {
+	if rm.a != nil && r.byAddr[rm.a.String()].r == rm {
 		delete(r.byAddr, rm.a.String())
 	}
-	if rm.b != nil {
+	if rm.b != nil && r.byAddr[rm.b.String()].r == rm {
 		delete(r.byAddr, rm.b.String())
 	}
+}
+
+// Enforce the hard lifetime even between sweeps. The caller holds r.mu.
+func (r *udpRelay) expireLocked(rm *udpRoom, now time.Time) bool {
+	if now.Sub(rm.created) < relayRoomLifetime {
+		return false
+	}
+	r.dropRoomLocked(rm)
+	delete(r.rooms, rm.id)
+	return true
 }
 
 // isRelayControl 判断是否为格式完整的中继控制报文：JOIN 必须携带票据扩展，
@@ -228,6 +244,10 @@ func (r *udpRelay) handleCtrl(b []byte, ra *net.UDPAddr) {
 
 	r.mu.Lock()
 	rm := r.rooms[roomID]
+	if rm != nil && r.expireLocked(rm, now) {
+		r.mu.Unlock()
+		return
+	}
 	if rm == nil {
 		if !wa.VerifyRelayTicket(r.secret, roomArr[:], side, ticket, now) {
 			r.mu.Unlock()
@@ -273,7 +293,9 @@ func (r *udpRelay) handleCtrl(b []byte, ra *net.UDPAddr) {
 				r.mu.Unlock()
 				return
 			}
-			delete(r.byAddr, rm.a.String())
+			if r.byAddr[rm.a.String()].r == rm {
+				delete(r.byAddr, rm.a.String())
+			}
 		}
 		rm.a = ra
 		r.byAddr[ra.String()] = roomSide{r: rm, side: 1}
@@ -284,7 +306,9 @@ func (r *udpRelay) handleCtrl(b []byte, ra *net.UDPAddr) {
 				r.mu.Unlock()
 				return
 			}
-			delete(r.byAddr, rm.b.String())
+			if r.byAddr[rm.b.String()].r == rm {
+				delete(r.byAddr, rm.b.String())
+			}
 		}
 		rm.b = ra
 		r.byAddr[ra.String()] = roomSide{r: rm, side: 2}
@@ -310,13 +334,17 @@ func (r *udpRelay) handleData(b []byte, n int, ra *net.UDPAddr) {
 		return
 	}
 	rm := rs.r
+	if r.expireLocked(rm, now) {
+		r.mu.Unlock()
+		return
+	}
 	var dst *net.UDPAddr
 	if rs.side == 1 {
 		dst = rm.b
 	} else {
 		dst = rm.a
 	}
-	if dst == nil {
+	if dst == nil || r.byAddr[dst.String()].r != rm {
 		r.mu.Unlock()
 		return
 	}
