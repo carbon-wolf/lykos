@@ -229,7 +229,16 @@ func (r *getRun) serveGet(id, p string, off int64, rate int, f getSource) {
 	if !r.send(&wa.Msg{T: "fbegin", ID: id, Size: size, Path: p, Offset: off, E: prefixSHA, ModTime: st.ModTime().Unix(), OK: true}) {
 		return
 	}
-	buf := make([]byte, 48*1024)
+	// A 48 KiB chunk becomes 64 KiB on WSS, enough to occupy a 1 Mbit/s
+	// link for half a second. For explicitly paced downloads target at most
+	// 100 ms of payload per burst, rounded down to 4 KiB units. Keep a floor
+	// to avoid tiny frames at very low rates. The clock below stays cumulative.
+	const unit = 4 << 10
+	chunk := 48 << 10
+	if rate > 0 {
+		chunk = min(chunk, max(unit, rate/10/unit*unit))
+	}
+	buf := make([]byte, chunk)
 	start := time.Now()
 	var sent int64
 	emptyReads := 0
