@@ -991,6 +991,11 @@ func (p *P2P) sendStreamGeneric(totalLen int64, total uint32, readChunk func(sq 
 		_ = p.sendTo(ua, p2pTypeMeta, tid, 0, meta)
 		_ = p.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 		n, _, err := p.conn.ReadFromUDP(buf)
+		// Closing the owning session ends retries immediately. A closed
+		// socket returns synchronously and cannot produce a later receipt.
+		if errors.Is(err, net.ErrClosed) {
+			return err
+		}
 		if err == nil {
 			if t, mt, _, _, derr := p.openFrame(buf[:n]); derr == nil && t == p2pTypeMAck && mt == tid {
 				break
@@ -1121,6 +1126,9 @@ func (p *P2P) sendStreamGeneric(totalLen int64, total uint32, readChunk func(sq 
 		_ = p.conn.SetReadDeadline(time.Now().Add(3 * time.Millisecond))
 		for i := 0; i < 128; i++ {
 			n, _, err := p.conn.ReadFromUDP(buf)
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
 			if err != nil {
 				break
 			}
@@ -1171,6 +1179,11 @@ func (p *P2P) recvMeta(buf []byte) (uint32, int64, uint32, error) {
 	for {
 		_ = p.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		n, _, err := p.conn.ReadFromUDP(buf)
+		// Closing the owning session ends retries immediately. A closed
+		// socket returns synchronously and cannot produce a later receipt.
+		if errors.Is(err, net.ErrClosed) {
+			return 0, 0, 0, err
+		}
 		if err == nil {
 			if t, mt, _, payload, derr := p.openFrame(buf[:n]); derr == nil && t == p2pTypeMeta && len(payload) >= 20 {
 				tid = mt
@@ -1259,6 +1272,9 @@ func (p *P2P) recvDataLoop(buf []byte, tid uint32, totalLen int64, total uint32,
 		}
 		_ = p.conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 		n, _, err := p.conn.ReadFromUDP(buf)
+		if errors.Is(err, net.ErrClosed) {
+			break
+		}
 		if err != nil {
 			continue
 		}
