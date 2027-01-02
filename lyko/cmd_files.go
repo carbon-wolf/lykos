@@ -141,6 +141,12 @@ func (c *ctl) getJSONWithExpectation(agentID, remote, local string, offset int64
 // transfers. Every file attempt in one tree observes the same absolute
 // deadline; a zero/invalid budget is fail-closed as expired.
 func (c *ctl) getJSONWithExpectationWithin(agentID, remote, local string, offset int64, rate int, timeout time.Duration, opts xferOpts, exp *fileExpectation, budget waitBudget) (*fileOut, int) {
+	return c.getJSONWithinOps(agentID, remote, local, offset, rate, timeout, opts, exp, budget, wssFileCommitOps())
+}
+
+// Keep WSS staging operations scoped to this download. Measuring a slow
+// consumer must not replace file operations for other requests.
+func (c *ctl) getJSONWithinOps(agentID, remote, local string, offset int64, rate int, timeout time.Duration, opts xferOpts, exp *fileExpectation, budget waitBudget, wssOps wa.FileCommitOps) (*fileOut, int) {
 	localPath := resolveLocal(local, remote)
 	res := &fileOut{Agent: agentID, Remote: remote, Local: localPath}
 	start := time.Now()
@@ -336,7 +342,7 @@ func (c *ctl) getJSONWithExpectationWithin(agentID, remote, local string, offset
 		_, serr := c.writeTracked(budget, req)
 		return serr
 	}
-	dlRes, derr, dcode := runWSSDownloadTrackedAt(id, sub, localPath, remote, offset, timeout, opts.Progress, exp, sendGet, budget, baseline, wssFileCommitOps())
+	dlRes, derr, dcode := runWSSDownloadTrackedAt(id, sub, localPath, remote, offset, timeout, opts.Progress, exp, sendGet, budget, baseline, wssOps)
 	if derr != nil {
 		res.Error = derr.Error()
 		res.ElapsedMs = time.Since(start).Milliseconds()
