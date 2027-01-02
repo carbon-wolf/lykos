@@ -133,21 +133,41 @@ func runWatch(o *options, jsonOut bool) int {
 		gateOpts.yes = watchYes
 		watchDecision = enforceGateCLI(watchGateDec, o.agent, &gateOpts, jsonOut, activeAudit)
 	}
-	c, err := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
+	c, err := dialWithSnapshots(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure, true)
 	if err != nil {
 		failOut(jsonOut, exitNoAgent, "dial: "+err.Error(), "")
+	}
+	defer func() { _ = c.conn.Close() }()
+	reportGap := func() int {
+		const msg = "watch incomplete: agent snapshot queue overflow"
+		if jsonOut {
+			emit(errOut{OK: false, Error: msg})
+		} else {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		return exitFailed
 	}
 	timeout := watchTimeout
 	count := watchCount
 	deadline := time.Now().Add(timeout)
 	seen := map[string]bool{}
 	emitted := 0
-	for _, a := range c.awaitAgents(2 * time.Second) {
+	initial := c.awaitAgents(2 * time.Second)
+	if c.agentGaps.Load() != 0 {
+		return reportGap()
+	}
+	for _, a := range initial {
+		if c.agentGaps.Load() != 0 {
+			return reportGap()
+		}
 		seen[a.ID] = true
 		if watchAny && matchWatchPrefix(a.ID, o.agent) {
 			emitWatch(watchOut{OK: true, Event: "online", Agent: toJAgent(a)}, jsonOut)
 			emitted++
 			if emitted >= count {
+				if c.agentGaps.Load() != 0 {
+					return reportGap()
+				}
 				return exitOK
 			}
 		}
@@ -166,7 +186,10 @@ func runWatch(o *options, jsonOut bool) int {
 		select {
 		case <-c.doneCh:
 			timer.Stop()
-			nc, derr := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
+			if c.agentGaps.Load() != 0 {
+				return reportGap()
+			}
+			nc, derr := dialWithSnapshots(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure, true)
 			if derr != nil {
 				if jsonOut {
 					emit(errOut{OK: false, Error: "watch disconnected: " + derr.Error()})
@@ -178,17 +201,15 @@ func runWatch(o *options, jsonOut bool) int {
 		case m := <-c.agCh:
 			timer.Stop()
 			if c.agentGaps.Load() != 0 {
-				if jsonOut {
-					emit(errOut{OK: false, Error: "watch incomplete: agent snapshot queue overflow"})
-				} else {
-					fmt.Fprintln(os.Stderr, "watch incomplete: agent snapshot queue overflow")
-				}
-				return exitFailed
+				return reportGap()
 			}
 			if m.T != "agents" {
 				continue
 			}
-			for _, a := range m.List {
+			for _, a := range c.takeSnapshot(m) {
+				if c.agentGaps.Load() != 0 {
+					return reportGap()
+				}
 				if seen[a.ID] {
 					continue
 				}
@@ -213,6 +234,9 @@ func runWatch(o *options, jsonOut bool) int {
 				emitWatch(ev, jsonOut)
 				emitted++
 				if emitted >= count {
+					if c.agentGaps.Load() != 0 {
+						return reportGap()
+					}
 					return exitOK
 				}
 			}
@@ -224,6 +248,9 @@ func runWatch(o *options, jsonOut bool) int {
 			}
 			return exitTimeout
 		}
+	}
+	if c.agentGaps.Load() != 0 {
+		return reportGap()
 	}
 	return exitOK
 }

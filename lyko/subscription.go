@@ -151,11 +151,19 @@ func (r *request) tryRecv() (*wa.Msg, bool, error) {
 	if len(r.queue) == 0 {
 		return nil, false, nil
 	}
+	m := r.popLocked()
+	return &m, true, nil
+}
+
+// popLocked releases reference fields before slicing. The queue may keep
+// the backing array alive long after these bytes leave the logical budget.
+func (r *request) popLocked() wa.Msg {
 	m := r.queue[0]
+	r.queue[0] = wa.Msg{}
 	r.queue = r.queue[1:]
 	r.bytes -= waMsgSize(m)
 	r.broadcastLocked()
-	return &m, true, nil
+	return m
 }
 
 // next waits for the next accepted frame of this request until budget expires,
@@ -184,10 +192,7 @@ func (r *request) next(b waitBudget) (*wa.Msg, error) {
 			return nil, errRequestReleased
 		}
 		if len(r.queue) > 0 {
-			m := r.queue[0]
-			r.queue = r.queue[1:]
-			r.bytes -= waMsgSize(m)
-			r.broadcastLocked()
+			m := r.popLocked()
 			r.mu.Unlock()
 			return &m, nil
 		}

@@ -65,6 +65,8 @@ type ctl struct {
 	routes            map[string]*routeEnt
 	requests          map[string]*request // 已迁移请求的活动订阅（受 routeMu 保护）
 	agentGaps         atomic.Uint64
+	watchSnapshots    bool // immutable before starting the reader
+	watchBytes        atomic.Int64
 	droppedFrames     atomic.Int64 // 被跟踪请求丢弃/拒收的帧计数（迟到/来源或类型不符/满队列）
 	subMaxMsgs        int          // 测试可覆盖的订阅队列条数上限（0=默认）
 	subMaxBytes       int          // 测试可覆盖的订阅队列字节上限（0=默认）
@@ -126,6 +128,14 @@ func (c *ctl) nextID(prefix string) string {
 }
 
 func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) (*ctl, error) {
+	return dialWithSnapshots(urls, ips, user, pass, tokKey, caFile, insecure, false)
+}
+
+func dialWithSnapshots(urls, ips []string, user, pass, tokKey, caFile string, insecure, watch bool) (*ctl, error) {
+	depth := 1
+	if watch {
+		depth = 128
+	}
 	for _, u := range urls {
 		if err := wa.ValidateHubURL(u, insecure); err != nil {
 			return nil, err
@@ -191,14 +201,15 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 	var tagB [2]byte
 	_, _ = rand.Read(tagB[:])
 	c := &ctl{
-		conn:   conn,
-		msgCh:  make(chan wa.Msg, 4096),
-		agCh:   make(chan wa.Msg, 128),
-		doneCh: make(chan struct{}),
-		routes: map[string]*routeEnt{},
-		paths:  map[string]string{},
-		files:  map[string]*os.File{},
-		tag:    hex.EncodeToString(tagB[:]),
+		conn:           conn,
+		msgCh:          make(chan wa.Msg, 4096),
+		agCh:           make(chan wa.Msg, depth),
+		watchSnapshots: watch,
+		doneCh:         make(chan struct{}),
+		routes:         map[string]*routeEnt{},
+		paths:          map[string]string{},
+		files:          map[string]*os.File{},
+		tag:            hex.EncodeToString(tagB[:]),
 	}
 	// 心跳：每 25s ping，读超时 75s；pong 或任意数据帧都会续期。
 	_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
@@ -263,25 +274,14 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 func (c *ctl) routeMsg(m wa.Msg) {
 	if m.T == "agents" {
 		c.setAgents(m.List)
-		// Lists are snapshots. Keep the newest one under pressure. A watch
-		// that needed every transition must detect the gap and fail explicitly.
-		select {
-		case c.agCh <- m:
-		default:
+		c.publishSnapshot(m)
+		// asyncMsg reads the current agent state. Never pin a history of
+		// full lists in msgCh while a CLI command is busy or has no REPL.
+		if !c.watchSnapshots {
 			select {
-			case <-c.agCh:
-				c.agentGaps.Add(1)
+			case c.msgCh <- wa.Msg{T: "agents"}:
 			default:
 			}
-			select {
-			case c.agCh <- m:
-			default:
-				c.agentGaps.Add(1)
-			}
-		}
-		select {
-		case c.msgCh <- m:
-		default:
 		}
 		return
 	}
@@ -322,8 +322,11 @@ func (c *ctl) awaitAgents(timeout time.Duration) []wa.AgentInfo {
 	for {
 		select {
 		case m := <-c.agCh:
+			if c.watchSnapshots && c.agentGaps.Load() != 0 {
+				return nil
+			}
 			if m.T == "agents" {
-				return c.agentSnapshot()
+				return c.takeSnapshot(m)
 			}
 		case <-c.doneCh:
 			return c.agentSnapshot()
