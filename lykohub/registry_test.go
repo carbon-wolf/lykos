@@ -96,6 +96,14 @@ func n2Setup(t *testing.T) *n2Lab {
 	lab.env = newTestHubWithConfig(t, func(h *hub) {
 		h.auth = &tokenChecker{reg: r}
 		h.audit = newHubAuditLogger(filepath.Join(t.TempDir(), "audit"))
+		// httptest.Server.Close does not wait for upgraded WebSockets.
+		// Drain their disconnect audit writes before removing the lab files.
+		t.Cleanup(func() {
+			h.closeAllConnections()
+			if !h.waitNoConnections(5 * time.Second) {
+				t.Error("registry sessions did not drain before lab teardown")
+			}
+		})
 	})
 	lab.env.ctrlKey = lab.admin.Secret
 	lab.env.ctrlROKey = lab.ctrl.Secret
@@ -496,8 +504,15 @@ func TestN2aIdleExpiryWatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
-	defer close(stop)
-	go r.watch(stop)
+	done := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		r.watch(stop)
+	}()
 	c := connectCtrlRO(t, l.env)
 	select {
 	case _, ok := <-c.msgs:
