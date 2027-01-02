@@ -63,12 +63,16 @@ func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{}
 	v := &vncViewer{
 		c: c, aid: aid, opts: opts,
 		stop:   make(chan struct{}),
-		sessID: c.nextID("vnc"),
+		sessID: c.nextRequestID("vnc"),
 	}
 	curVncViewer = v
 	defer func() { curVncViewer = nil }()
-	ch := c.subscribe(v.sessID)
-	defer c.unsubscribe(v.sessID)
+	inbox, err := c.openStream(v.sessID, aid, "vnc", "vframe")
+	if err != nil {
+		return err
+	}
+	defer inbox.release()
+	ch := inbox.frames
 	params, _ := json.Marshal(map[string]interface{}{
 		"fps": opts.FPS, "q": opts.Q, "scale": opts.Scale,
 	})
@@ -86,9 +90,14 @@ func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{}
 		}
 	}()
 	// 等 open
+	opening := time.NewTimer(15 * time.Second)
+	defer opening.Stop()
 	for {
 		select {
 		case m := <-ch:
+			if m.T == "err" {
+				return fmt.Errorf("vnc open: %s", RedactForOutput(m.Msg))
+			}
 			if m.T == "vnc" && m.Cmd == "open" {
 				if !m.OK {
 					return fmt.Errorf("agent 拒绝 vnc 会话: %s", m.Msg)
@@ -97,7 +106,7 @@ func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{}
 			}
 		case <-c.doneCh:
 			return fmt.Errorf("控制连接已断开")
-		case <-time.After(15 * time.Second):
+		case <-opening.C:
 			return fmt.Errorf("vnc start 超时（agent 无响应）")
 		}
 	}
@@ -125,10 +134,15 @@ opened:
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	expires := time.NewTimer(timeout)
+	defer expires.Stop()
 	for {
 		select {
 		case m := <-ch:
 			switch m.T {
+			case "err":
+				v.shutdown()
+				return fmt.Errorf("vnc stream: %s", RedactForOutput(m.Msg))
 			case "vframe":
 				atomic.AddInt64(&v.framesIn, 1)
 				atomic.AddInt64(&v.bytesIn, int64(base64Len(m.D)))
@@ -164,7 +178,7 @@ opened:
 			logf("[vnc] 控制连接断开，会话结束")
 			v.shutdown()
 			return nil
-		case <-time.After(timeout):
+		case <-expires.C:
 			logf("[vnc] 会话超时（%s），自动结束", timeout)
 			v.shutdown()
 			return nil

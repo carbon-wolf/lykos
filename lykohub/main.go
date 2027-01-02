@@ -29,17 +29,19 @@ var upgrader = websocket.Upgrader{
 // ---------- 路由 ----------
 
 type peer struct {
-	conn      *websocket.Conn
-	role      string
-	keyLabel  string
-	readOnly  bool
-	clientIP  string
-	id        string
-	info      wa.AgentInfo
-	out       chan []byte
-	done      chan struct{}
-	closed    atomic.Bool
-	closeOnce sync.Once
+	getCancel   bool // negotiated during hello, immutable after registration
+	conn        *websocket.Conn
+	role        string
+	keyLabel    string
+	readOnly    bool
+	clientIP    string
+	id          string
+	info        wa.AgentInfo
+	out         chan []byte
+	queuedBytes atomic.Int64
+	done        chan struct{}
+	closed      atomic.Bool
+	closeOnce   sync.Once
 }
 
 func newPeer(c *websocket.Conn) *peer {
@@ -55,6 +57,7 @@ func (p *peer) writeLoop() {
 		case <-p.done:
 			return
 		case b := <-p.out:
+			p.queuedBytes.Add(-int64(len(b)))
 			_ = p.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 			if err := p.conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
 				return
@@ -78,17 +81,32 @@ func (p *peer) send(m *wa.Msg) error {
 	if p.closed.Load() {
 		return errors.New("peer closed")
 	}
-	b := wa.EncodeMsg(m) // 入队，由本 peer 唯一 writeLoop 按序写出
-	select {
-	case <-p.done:
+	return p.enqueue(wa.EncodeMsg(m))
+}
+
+const maxPeerQueuedBytes = 32 << 20
+
+// Encoded snapshots are immutable and may be shared by many peers. Charge
+// every recipient for its own backlog, regardless of the frame count.
+func (p *peer) enqueue(b []byte) error {
+	if p.closed.Load() {
 		return errors.New("peer closed")
-	case p.out <- b:
-	default:
-		log.Printf("peer %s (%s) output queue full, closing slow consumer", p.id, p.role)
-		p.close()
-		return errors.New("slow consumer")
 	}
-	return nil
+	size := int64(len(b))
+	if p.queuedBytes.Add(size) <= maxPeerQueuedBytes {
+		select {
+		case <-p.done:
+			p.queuedBytes.Add(-size)
+			return errors.New("peer closed")
+		case p.out <- b:
+			return nil
+		default:
+		}
+	}
+	p.queuedBytes.Add(-size)
+	log.Printf("peer %s (%s) output queue full, closing slow consumer", p.id, p.role)
+	p.close()
+	return errors.New("slow consumer")
 }
 
 // recv 读一帧业务消息。解码失败返回 (nil, nil) 让调用方跳过。
@@ -134,6 +152,7 @@ var (
 // agentChild，控制端侧看到 hub 令牌 token=internalID）；hub 在回包时恢复 clientID。
 // 内部 ID 永不复用，因此路由释放后旧操作迟到的回包不会命中复用同名 clientID 的新路由。
 type routeEntry struct {
+	getPeer     *peer // only live, cancellable WSS file reads
 	key         routeKey
 	internalID  string
 	clientID    string
@@ -179,6 +198,9 @@ const (
 )
 
 type hub struct {
+	// Serialize membership changes with snapshot publication. Never wait for
+	// this mutex with the route lock held. Socket writes remain asynchronous.
+	agentPublish       sync.Mutex
 	mu                 sync.Mutex
 	agents             map[string]*peer
 	ctrls              map[*peer]bool
@@ -407,6 +429,10 @@ func (h *hub) removeRouteLocked(key routeKey) {
 	// 反向监听父路由被隐式移除（TTL/配额淘汰/控制端断线/子连接异常）时，同样通知节点
 	// 关闭监听 socket（显式 pf rstop 已转发给节点，finishCtrlMsgLocked 会先清掉 pfListen
 	// 以避免重复通知）。
+	if e.getPeer != nil && h.agents[e.agentID] == e.getPeer {
+		h.queuePFNotifyLocked(e, &wa.Msg{T: wa.GetCancel, ID: e.wireID()})
+		e.getPeer = nil
+	}
 	if e.kind == kindShell && e.shellPeer != nil && h.agents[e.agentID] == e.shellPeer {
 		h.queuePFNotifyLocked(e, &wa.Msg{T: "shell_stop", ID: e.wireID()})
 		e.shellPeer = nil
@@ -774,6 +800,7 @@ func (h *hub) finishAgentMsg(e *routeEntry, m *wa.Msg) {
 		// 上传/下载流等待的是 fend/err 终态，不能被 exit 提前释放。
 		remove = e.kind == kindStream && e.stream == streamExec
 	case "fend":
+		e.getPeer = nil
 		remove = e.kind == kindStream && (e.stream == streamUpload || e.stream == streamDownload)
 	case "msg":
 		remove = m.Msg == "ok" && (e.kind == kindReq || (e.kind == kindStream && e.stream == streamExec))
@@ -786,6 +813,7 @@ func (h *hub) finishAgentMsg(e *routeEntry, m *wa.Msg) {
 	case "pfend":
 		remove = (m.Cmd == "eof" || m.Cmd == "rst") && (e.kind == kindChild || e.kind == kindPF)
 	case "err":
+		e.getPeer = nil
 		remove = true // err 已投递给属主本人，任何类型路由都可回收
 	}
 	if remove {
@@ -805,6 +833,9 @@ func (h *hub) forwardCtrlMsg(p *peer, m *wa.Msg) error {
 }
 
 func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
+	if m.T == wa.GetCancel {
+		return errors.New("hub-only cleanup message")
+	}
 	if m.Agent == "" {
 		return nil
 	}
@@ -840,6 +871,9 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 	out := *m
 	out.ID = e.wireID()
 	entryKey := e.key
+	if m.T == "get" && tgt.getCancel {
+		e.getPeer = tgt
+	}
 	if m.T == "shell_start" {
 		e.shellPeer = tgt
 	}
@@ -860,6 +894,7 @@ func (h *hub) forwardCtrlMsgInner(p *peer, m *wa.Msg) error {
 		h.mu.Lock()
 		if h.routes[entryKey] == e {
 			if c.created {
+				e.getPeer = nil
 				e.shellPeer = nil // start was not enqueued
 				h.removeRouteLocked(entryKey)
 			} else if c.reused {
@@ -1036,6 +1071,8 @@ func (h *hub) noteDropped(agentID, typ, id string) {
 // addAgent 注册 agent。若 base 已被占用（比如同一个 exe 跑了两份，默认 id 都是主机名），
 // 不再踢掉旧连接（那会让两份实例互相抢占、永远在线），而是给新连接分配 base-2 / base-3。
 func (h *hub) addAgent(p *peer, base string, info wa.AgentInfo) string {
+	h.agentPublish.Lock()
+	defer h.agentPublish.Unlock()
 	h.mu.Lock()
 	id := base
 	for i := 2; ; i++ {
@@ -1066,6 +1103,10 @@ func (h *hub) addCtrl(p *peer) {
 }
 
 func (h *hub) drop(p *peer) {
+	if p.role == "agent" {
+		h.agentPublish.Lock()
+		defer h.agentPublish.Unlock()
+	}
 	h.mu.Lock()
 	changed := false
 	if p.role == "agent" {
@@ -1100,22 +1141,26 @@ func (h *hub) agentList() []wa.AgentInfo {
 	return out
 }
 
-func (h *hub) broadcastAgents() {
-	m := &wa.Msg{T: "agents", List: h.agentList()}
-	h.broadcast(m)
+func (h *hub) sendAgentSnapshot(p *peer) {
+	h.agentPublish.Lock()
+	defer h.agentPublish.Unlock()
+	_ = p.send(&wa.Msg{T: "agents", List: h.agentList()})
 }
 
-// broadcast 仅用于 hub 自身生成的全局控制消息（agents 节点列表变更），
-// 绝不用于转发 agent 回包；agent 回包一律按 (agent, ID) 定向路由。
-func (h *hub) broadcast(m *wa.Msg) {
+// Caller holds agentPublish. Encode once outside the routing mutex.
+func (h *hub) broadcastAgents() {
 	h.mu.Lock()
 	cp := make([]*peer, 0, len(h.ctrls))
 	for p := range h.ctrls {
 		cp = append(cp, p)
 	}
 	h.mu.Unlock()
+	if len(cp) == 0 {
+		return
+	}
+	b := wa.EncodeMsg(&wa.Msg{T: "agents", List: h.agentList()})
 	for _, p := range cp {
-		_ = p.send(m)
+		_ = p.enqueue(b)
 	}
 }
 
@@ -1204,6 +1249,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			return // 控制端凭据不能伪装成 agent 上线（反之亦然）
 		}
 		p.role = "agent"
+		p.getCancel = first.State == wa.GetCancelCapability
 		base := first.ID
 		if base == "" {
 			base = first.Host
@@ -1256,7 +1302,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 		p.role = "ctrl"
 		h.addCtrl(p)
 		h.audit.Log(hubAuditEntry{Event: "ctrl_connect", Role: keyEnt.role, Actor: p.keyLabel, ClientIP: p.clientIP})
-		_ = p.send(&wa.Msg{T: "agents", List: h.agentList()})
+		h.sendAgentSnapshot(p)
 		for {
 			m, err := p.recv(c)
 			if err != nil {
@@ -1292,7 +1338,7 @@ func (h *hub) ws(w http.ResponseWriter, r *http.Request) {
 			}
 			switch m.T {
 			case "list":
-				_ = p.send(&wa.Msg{T: "agents", List: h.agentList()})
+				h.sendAgentSnapshot(p)
 			case "keys":
 				b, _ := json.Marshal(h.auth.listKeys())
 				_ = p.send(&wa.Msg{T: "keys", ID: m.ID, D: string(b), OK: true})

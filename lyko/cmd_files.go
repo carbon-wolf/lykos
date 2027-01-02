@@ -329,7 +329,11 @@ func (c *ctl) getJSONWithExpectationWithin(agentID, remote, local string, offset
 	}
 	defer sub.release()
 	sendGet := func() error {
-		_, serr := c.writeTracked(budget, &wa.Msg{T: "get", Agent: agentID, ID: id, Path: remote, Offset: offset, Rate: rate})
+		req := &wa.Msg{T: "get", Agent: agentID, ID: id, Path: remote, Offset: offset, Rate: rate}
+		if !budget.unlimited() {
+			req.State = wa.GetBudgetPrefix + budget.remaining().String()
+		}
+		_, serr := c.writeTracked(budget, req)
 		return serr
 	}
 	dlRes, derr, dcode := runWSSDownloadTrackedAt(id, sub, localPath, remote, offset, timeout, opts.Progress, exp, sendGet, budget, baseline, wssFileCommitOps())

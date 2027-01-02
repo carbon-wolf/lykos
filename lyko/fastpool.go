@@ -81,6 +81,7 @@ type fastLink struct {
 	agentID string
 	id      string
 	ch      chan wa.Msg
+	inbox   *streamInbox
 	mode    string // direct | udp-relay
 
 	// closeFn is an instance seam; when set it replaces stop/unsubscribe/p.Close
@@ -114,8 +115,8 @@ func (l *fastLink) close(c *ctl) {
 		}
 		if c != nil && l.id != "" {
 			_, _ = c.writeTracked(c.deadlineBudget(2*time.Second), &wa.Msg{T: "p2p", Agent: l.agentID, ID: l.id, Cmd: "stop"})
-			c.unsubscribe(l.id)
 		}
+		l.inbox.release()
 		if l.p != nil {
 			l.p.Close()
 		}

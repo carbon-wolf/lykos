@@ -169,20 +169,17 @@ type getSource interface {
 
 // doGet 支持从任意偏移开始（断点续传）与限速。SHA256 覆盖整个文件（前缀 + 本次发送），
 // 与控制端按本地前缀+收到的块累计校验保持一致。
-func (a *agent) doGet(m *wa.Msg) {
-	go func() {
-		id, p := m.ID, m.Path
-		f, err := os.Open(p)
-		if err != nil {
-			a.send(&wa.Msg{T: "err", ID: id, Msg: err.Error()})
-			return
-		}
-		a.serveGet(id, p, m.Offset, m.Rate, f)
-	}()
+func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
+	r := a.beginGet(id, "")
+	if r == nil {
+		_ = f.Close()
+		return
+	}
+	defer r.release()
+	r.serveGet(id, p, off, rate, f)
 }
 
-// serveGet 发送文件。任何读取/摘要/关闭/入队失败都必须以 err 终止，绝不把读错误当 EOF 报成功。
-func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
+func (r *getRun) serveGet(id, p string, off int64, rate int, f getSource) {
 	closed := false
 	closeSource := func() error {
 		if closed {
@@ -196,7 +193,7 @@ func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
 			_ = f.Close()
 		}
 	}()
-	fail := func(msg string) { a.send(&wa.Msg{T: "err", ID: id, Msg: msg}) }
+	fail := func(msg string) { r.send(&wa.Msg{T: "err", ID: id, Msg: msg}) }
 
 	st, err := f.Stat()
 	if err != nil {
@@ -219,7 +216,7 @@ func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
 			fail("seek: " + serr.Error())
 			return
 		}
-		if _, cerr := io.CopyN(h, f, off); cerr != nil {
+		if _, cerr := io.CopyN(h, getReader{r, f}, off); cerr != nil {
 			fail("read prefix: " + cerr.Error())
 			return
 		}
@@ -229,7 +226,7 @@ func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
 		}
 		prefixSHA = hex.EncodeToString(h.Sum(nil))
 	}
-	if !a.send(&wa.Msg{T: "fbegin", ID: id, Size: size, Path: p, Offset: off, E: prefixSHA, ModTime: st.ModTime().Unix(), OK: true}) {
+	if !r.send(&wa.Msg{T: "fbegin", ID: id, Size: size, Path: p, Offset: off, E: prefixSHA, ModTime: st.ModTime().Unix(), OK: true}) {
 		return
 	}
 	buf := make([]byte, 48*1024)
@@ -237,6 +234,9 @@ func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
 	var sent int64
 	emptyReads := 0
 	for {
+		if r.stopped() {
+			return
+		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
 			emptyReads = 0
@@ -245,14 +245,16 @@ func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
 				return
 			}
 			chunkOff := off + sent
-			if !a.send(&wa.Msg{T: "fchunk", ID: id, Offset: chunkOff, Size: int64(n), D: base64.StdEncoding.EncodeToString(buf[:n])}) {
+			if !r.send(&wa.Msg{T: "fchunk", ID: id, Offset: chunkOff, Size: int64(n), D: base64.StdEncoding.EncodeToString(buf[:n])}) {
 				return
 			}
 			sent += int64(n)
 			if rate > 0 {
 				want := time.Duration(float64(sent) / float64(rate) * float64(time.Second))
 				if d := want - time.Since(start); d > 0 {
-					time.Sleep(d)
+					if !r.wait(d) {
+						return
+					}
 				}
 			}
 		}
@@ -279,7 +281,7 @@ func (a *agent) serveGet(id, p string, off int64, rate int, f getSource) {
 		fail("close: " + cerr.Error())
 		return
 	}
-	a.send(&wa.Msg{T: "fend", ID: id, OK: true, Size: size, SHA256: hex.EncodeToString(h.Sum(nil))})
+	r.send(&wa.Msg{T: "fend", ID: id, OK: true, Size: size, SHA256: hex.EncodeToString(h.Sum(nil))})
 }
 
 // ---------- upload table / lifecycle ----------

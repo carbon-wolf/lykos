@@ -828,18 +828,22 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 	})
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
-	id := c.nextID("pp") + hex.EncodeToString(rnd[:])
+	id := c.nextRequestID("pp") + hex.EncodeToString(rnd[:])
 	// 先订阅再发 init，避免 agent 秒回 ack/cand 时因未订阅而被路由层丢弃（导致误报 e40）
 	m1, herr := sess.StartHandshake()
 	if herr != nil {
 		return p2pRes{}, newP2PErrorKind(op.op, p2pStateNotStarted, "", "handshake", failureProtocol, errors.New("p2p-handshake-init"))
 	}
-	sigCh := c.subscribe(id)
+	inbox, subErr := c.openStream(id, agentID, "p2p")
+	if subErr != nil {
+		return p2pRes{}, newP2PErrorKind(op.op, p2pStateNotStarted, "", "subscription", failureLocal, subErr)
+	}
+	sigCh := inbox.frames
 	mode := ""
 	attempt.bindRelease(func(healthy bool) {
 		if healthy {
 			gen := c.currentGeneration()
-			link := &fastLink{p: p, agentID: agentID, id: id, ch: sigCh, mode: mode, gen: gen, reusable: false}
+			link := &fastLink{p: p, agentID: agentID, id: id, ch: sigCh, inbox: inbox, mode: mode, gen: gen, reusable: false}
 			if since, ok := c.agentSince(agentID); ok {
 				link.agentSince = since
 			}
@@ -850,7 +854,7 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 			}
 			return
 		}
-		c.unsubscribe(id)
+		inbox.release()
 		_, _ = c.writeTracked(c.deadlineBudget(2*time.Second), &wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "stop"})
 		if p != nil {
 			p.Close()
@@ -919,7 +923,7 @@ func (c *ctl) p2pRun(agentID string, op p2pOp, transfer func(p *wa.P2P, sig <-ch
 			if m.T == "err" {
 				// hub 路由层拒绝不是节点回执。仅当尚未发送 confirm/cand 时，该拒绝
 				// 只能对应 init（操作未送达）；否则 init 可能已送达，put 按未知处理。
-				if derived || sentCands {
+				if derived || sentCands || m.State == localOverflow {
 					return p2pRes{}, p2pPostInitError(op.op, "", "hub-route", errors.New(m.Msg))
 				}
 				return p2pRes{}, newP2PErrorKind(op.op, p2pStateNotStarted, "", "hub-route", classifyWSSErrText(m.Msg), errors.New(m.Msg))

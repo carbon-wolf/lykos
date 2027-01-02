@@ -358,6 +358,7 @@ type upload struct {
 }
 
 type agent struct {
+	gets      map[string]*getRun
 	conn      *websocket.Conn
 	mu        sync.Mutex
 	consoles  map[string]*winConsole
@@ -571,6 +572,8 @@ func (a *agent) handle(m *wa.Msg) {
 	// 文件
 	case "get":
 		a.doGet(m)
+	case wa.GetCancel:
+		a.cancelGet(m.ID)
 	case "put":
 		a.handlePut(m)
 	case "tar":
@@ -749,6 +752,7 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 		close(wDone)
 		a.mu.Lock()
 		a.conn = nil
+		a.gets = nil // old workers observe their captured wDone, never the next writer
 		a.hiQ, a.loQ, a.wDone = nil, nil, nil
 		execs := a.execs
 		shells := a.shells
@@ -783,7 +787,7 @@ func (a *agent) run(urls []string, user, pass, tokKey, caFile string, insecure b
 	}()
 	st := tokenState()
 	a.send(&wa.Msg{
-		T: "hello", ID: a.id, Host: a.host, User: os.Getenv("USERNAME"), Arch: "amd64", Ver: a.terminalVersion(),
+		T: "hello", State: wa.GetCancelCapability, ID: a.id, Host: a.host, User: os.Getenv("USERNAME"), Arch: "amd64", Ver: a.terminalVersion(),
 		OK: st.Elevated, Integrity: st.Integrity, AdminGroup: st.AdminGroup, ElevType: st.ElevType,
 	})
 	for {

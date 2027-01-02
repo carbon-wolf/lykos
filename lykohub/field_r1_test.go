@@ -126,3 +126,39 @@ func TestR1ControllerLossReleasesShellRouteForSameClientIDReuse(t *testing.T) {
 	}
 	node.expectQuiet(150 * time.Millisecond)
 }
+
+func TestFieldR1DownloadReleaseTargetsOriginalNode(t *testing.T) {
+	env := newTestHub(t)
+	a := dialClient(t, env.srv.URL, "agent", env.agentKey)
+	a.send(&wa.Msg{T: "hello", ID: "download", State: "get-cancel-v1"})
+	if a.nextType("hello_ack", 2*time.Second) == nil {
+		t.Fatal("no hello ack")
+	}
+	owner := connectCtrlRO(t, env)
+	owner.send(&wa.Msg{T: "get", ID: "test", Agent: "download"})
+	req := a.nextType("get", 2*time.Second)
+	if req == nil {
+		t.Fatal("get not received")
+	}
+	other := connectCtrl(t, env)
+	other.send(&wa.Msg{T: "get_cancel", ID: "test", Agent: "download"})
+	if got := other.nextNonAgents(time.Second); got == nil || got.T != "err" {
+		t.Fatal("controller issued hub-only cleanup")
+	}
+	_ = owner.conn.Close()
+	stop := a.nextType("get_cancel", time.Second)
+	if stop == nil || stop.ID != req.ID {
+		t.Fatal("no cleanup for original internal ID")
+	}
+	other.send(&wa.Msg{T: "get", ID: "next", Agent: "download"})
+	second := a.nextType("get", 2*time.Second)
+	if second == nil {
+		t.Fatal("no second request")
+	}
+	a.send(&wa.Msg{T: "fend", ID: second.ID, OK: true})
+	if got := other.nextNonAgents(time.Second); got == nil || got.T != "fend" {
+		t.Fatal("missing terminal receipt")
+	}
+	_ = other.conn.Close()
+	a.expectQuiet(100 * time.Millisecond)
+}

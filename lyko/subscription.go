@@ -18,8 +18,7 @@ import (
 // 请求 ID、允许类型与来源的帧投递给登记对象。释放后同一 ID 的迟到帧只计数
 // 丢弃：不惰性创建路由、不复活订阅、不镜像进 REPL msgCh。
 //
-// 未迁移的 shell/pf/vnc/watch/p2p 等旧路径继续使用 ctl.subscribe/unsubscribe 与
-// 1024 槽 routeEnt 惰性缓存（见 ctl.go routeMsg 的 legacy 分支）。
+// Stream consumers use the same limits via streamInbox. No late frame creates a mailbox.
 
 const (
 	// trackedRequestPrefix 标记已迁移请求的本地 ID 前缀：newRequestID 生成形如
@@ -59,12 +58,13 @@ type request struct {
 	maxMsgs  int
 	maxBytes int
 
-	mu       sync.Mutex
-	queue    []wa.Msg
-	bytes    int
-	failure  error
-	released bool
-	changed  chan struct{} // broadcast: closed/replaced on every state change
+	mu              sync.Mutex
+	queue           []wa.Msg
+	bytes           int
+	failure         error
+	released        bool
+	pendingChildren map[string]*request // reverse listener only, protected by c.routeMu
+	changed         chan struct{}       // broadcast: closed/replaced on every state change
 }
 
 // waMsgSize is a bounded, deterministic approximation of a frame's footprint
@@ -254,10 +254,15 @@ func (r *request) release() {
 		r.broadcastLocked()
 	}
 	r.mu.Unlock()
+	children := r.pendingChildren
+	r.pendingChildren = nil
 	if cur := r.c.requests[r.id]; cur == r {
 		delete(r.c.requests, r.id)
 	}
 	r.c.routeMu.Unlock()
+	for _, child := range children {
+		child.release()
+	}
 }
 
 // openRequest registers a request subscription before its first frame is sent.

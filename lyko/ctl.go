@@ -64,9 +64,10 @@ type ctl struct {
 	routeMu           sync.Mutex
 	routes            map[string]*routeEnt
 	requests          map[string]*request // 已迁移请求的活动订阅（受 routeMu 保护）
-	droppedFrames     atomic.Int64        // 被跟踪请求丢弃/拒收的帧计数（迟到/来源或类型不符/满队列）
-	subMaxMsgs        int                 // 测试可覆盖的订阅队列条数上限（0=默认）
-	subMaxBytes       int                 // 测试可覆盖的订阅队列字节上限（0=默认）
+	agentGaps         atomic.Uint64
+	droppedFrames     atomic.Int64 // 被跟踪请求丢弃/拒收的帧计数（迟到/来源或类型不符/满队列）
+	subMaxMsgs        int          // 测试可覆盖的订阅队列条数上限（0=默认）
+	subMaxBytes       int          // 测试可覆盖的订阅队列字节上限（0=默认）
 	agMu              sync.Mutex
 	agents            []wa.AgentInfo
 	nodeEpoch         map[string]uint64
@@ -240,7 +241,6 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 			_ = conn.Close()
 			close(c.msgCh)
 		}()
-		c.startRouteJanitor()
 		for {
 			_, data, err := conn.ReadMessage()
 			if err != nil {
@@ -259,13 +259,25 @@ func dial(urls, ips []string, user, pass, tokKey, caFile string, insecure bool) 
 	return c, nil
 }
 
-// awaitAgents 请求并等待最新的 agent 列表（静默，不打印任何消息）。
+// routeMsg must never wait for a consumer on the shared reader.
 func (c *ctl) routeMsg(m wa.Msg) {
 	if m.T == "agents" {
 		c.setAgents(m.List)
+		// Lists are snapshots. Keep the newest one under pressure. A watch
+		// that needed every transition must detect the gap and fail explicitly.
 		select {
 		case c.agCh <- m:
 		default:
+			select {
+			case <-c.agCh:
+				c.agentGaps.Add(1)
+			default:
+			}
+			select {
+			case c.agCh <- m:
+			default:
+				c.agentGaps.Add(1)
+			}
 		}
 		select {
 		case c.msgCh <- m:
@@ -282,109 +294,26 @@ func (c *ctl) routeMsg(m wa.Msg) {
 			req = c.requests[m.ID]
 		}
 		c.routeMu.Unlock()
-		if req != nil {
-			if !req.deliver(m) {
+		// Legacy asynchronous notices are rendered (and redacted) by the
+		// REPL. Do not allocate a mailbox or mirror expired tracked IDs.
+		if req == nil && !isTrackedRequestID(m.ID) && !strings.HasPrefix(m.ID, "pfc") && (m.T == "err" || m.T == "msg") {
+			select {
+			case c.msgCh <- m:
+			default:
 				c.noteDroppedFrame()
 			}
 			return
 		}
-		if isTrackedRequestID(m.ID) {
-			// 已迁移请求的迟到/无订阅帧：只计数丢弃，不惰性创建路由、不复活
-			// 订阅、不镜像进 REPL msgCh（请求 ID 永不复用）。
+		if req == nil || !req.routeFrame(m) {
 			c.noteDroppedFrame()
-			return
-		}
-		// Legacy compatibility path for not-yet-migrated sessions (shell/pf/vnc/
-		// watch/p2p and pre-B3 callers): keep the lazy 1024-slot mailbox and the
-		// msgCh mirror so existing session handlers continue to work.
-		c.routeMu.Lock()
-		e := c.routes[m.ID]
-		if e == nil {
-			e = &routeEnt{ch: make(chan wa.Msg, 1024)}
-			c.routes[m.ID] = e
-		}
-		e.last = time.Now()
-		ch := e.ch
-		noRefs := e.refs == 0
-		c.routeMu.Unlock()
-
-		if !noRefs {
-			select {
-			case ch <- m:
-				return
-			case <-c.doneCh:
-				return
-			case <-time.After(5 * time.Second):
-				return
-			}
-		}
-		select {
-		case ch <- m:
-		default:
-		}
-		select {
-		case c.msgCh <- m:
-		default:
 		}
 		return
 	}
 	select {
 	case c.msgCh <- m:
 	default:
+		c.noteDroppedFrame()
 	}
-}
-
-func (c *ctl) startRouteJanitor() {
-	go func() {
-		t := time.NewTicker(15 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-c.doneCh:
-				return
-			case now := <-t.C:
-				c.routeMu.Lock()
-				for id, e := range c.routes {
-					if e.refs == 0 && now.Sub(e.last) > 30*time.Second {
-						delete(c.routes, id)
-					}
-				}
-				c.routeMu.Unlock()
-			}
-		}
-	}()
-}
-
-func (c *ctl) subscribe(id string) chan wa.Msg {
-	if id == "" {
-		return c.msgCh
-	}
-	c.routeMu.Lock()
-	e := c.routes[id]
-	if e == nil {
-		e = &routeEnt{ch: make(chan wa.Msg, 1024)}
-		c.routes[id] = e
-	}
-	e.refs++
-	e.last = time.Now()
-	ch := e.ch
-	c.routeMu.Unlock()
-	return ch
-}
-
-func (c *ctl) unsubscribe(id string) {
-	if id == "" {
-		return
-	}
-	c.routeMu.Lock()
-	if e := c.routes[id]; e != nil {
-		e.refs--
-		e.last = time.Now()
-		if e.refs < 0 {
-			e.refs = 0
-		}
-	}
-	c.routeMu.Unlock()
 }
 
 func (c *ctl) awaitAgents(timeout time.Duration) []wa.AgentInfo {

@@ -164,18 +164,26 @@ func runWatch(o *options, jsonOut bool) int {
 		}
 		timer := time.NewTimer(wait)
 		select {
-		case m, ok := <-c.msgCh:
+		case <-c.doneCh:
 			timer.Stop()
-			if !ok {
-				nc, derr := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
-				if derr != nil {
-					if jsonOut {
-						emit(errOut{OK: false, Error: "watch disconnected: " + derr.Error()})
-					}
-					return exitNoAgent
+			nc, derr := dial(o.urls, o.ips, o.user, o.pass, o.tok, o.caCert, o.insecure)
+			if derr != nil {
+				if jsonOut {
+					emit(errOut{OK: false, Error: "watch disconnected: " + derr.Error()})
 				}
-				c = nc
-				continue
+				return exitNoAgent
+			}
+			c = nc
+			continue
+		case m := <-c.agCh:
+			timer.Stop()
+			if c.agentGaps.Load() != 0 {
+				if jsonOut {
+					emit(errOut{OK: false, Error: "watch incomplete: agent snapshot queue overflow"})
+				} else {
+					fmt.Fprintln(os.Stderr, "watch incomplete: agent snapshot queue overflow")
+				}
+				return exitFailed
 			}
 			if m.T != "agents" {
 				continue

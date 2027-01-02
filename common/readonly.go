@@ -24,6 +24,10 @@ func ReadOnlyAllowed(m *Msg) bool {
 		"get", "ls", "stat", "tar",
 		"jobs", "job_poll", "job_data", "sysinfo":
 		return true
+	case GetCancel:
+		// A hub cleanup is scoped to a read already in progress. Explicit
+		// controller messages of this type are rejected by the hub.
+		return m.Agent == "" && m.ID != ""
 	case "clip":
 		return m.D == "get"
 	case "p2p":

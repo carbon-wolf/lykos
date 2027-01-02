@@ -17,14 +17,20 @@ func runP2PDiag(o *options, jsonOut bool) int {
 	}
 	defer p.Close()
 	localCands := p.Cands(relayServerAddr())
-	id := c.nextID("pd")
-	subCh := c.subscribe(id)
-	defer c.unsubscribe(id)
+	id := c.nextRequestID("pd")
+	inbox, subErr := c.openStream(id, agentID, "p2p")
+	if subErr != nil {
+		failOut(jsonOut, exitFailed, subErr.Error(), agentID)
+	}
+	defer inbox.release()
+	subCh := inbox.frames
 	m1, herr := p.StartHandshake()
 	if herr != nil {
 		failOut(jsonOut, exitFailed, herr.Error(), agentID)
 	}
-	c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "diag", D: string(m1), E: string(wa.EncodeCands(localCands))})
+	if serr := c.send(&wa.Msg{T: "p2p", Agent: agentID, ID: id, Cmd: "diag", D: string(m1), E: string(wa.EncodeCands(localCands))}); serr != nil {
+		failOut(jsonOut, exitFailed, serr.Error(), agentID)
+	}
 
 	var peerCands []wa.P2PCand
 	derived := false
@@ -48,7 +54,14 @@ func runP2PDiag(o *options, jsonOut bool) int {
 		case <-hard.C:
 			out.Error = "diag timeout"
 			goto done
+		case <-c.doneCh:
+			out.Error = "connection closed"
+			goto done
 		case m := <-subCh:
+			if m.T == "err" {
+				out.Error = m.Msg
+				goto done
+			}
 
 			if m.T == "agents" {
 				// routeMsg already applied this notification in receive order.

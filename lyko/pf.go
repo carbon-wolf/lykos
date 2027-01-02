@@ -160,10 +160,15 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 				}
 			}(l)
 		case "R":
-			id := s.c.nextID("rfl")
-			ch := s.c.subscribe(id)
+			id := s.c.nextRequestID("rfl")
+			inbox, subErr := s.c.openStream(id, s.agentID, "pf")
+			if subErr != nil {
+				errs <- subErr
+				continue
+			}
+			ch := inbox.frames
 			if err := s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "rlisten", Path: sp.BindAddr}); err != nil {
-				s.c.unsubscribe(id)
+				inbox.release()
 				s.logError("[pf -R] rlisten not sent: %v; reverse listen not started", err)
 				errs <- fmt.Errorf("-R %s: send rlisten: %v", sp.BindAddr, err)
 				continue
@@ -175,23 +180,35 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 			wg.Add(1)
 			go func(id, target string, ch chan wa.Msg) {
 				defer wg.Done()
-				defer s.c.unsubscribe(id)
+				defer inbox.release()
 				for {
 					select {
 					case <-s.stop:
 						return
+					case <-s.c.doneCh:
+						return
 					case m := <-ch:
+						if m.T == "err" {
+							errs <- fmt.Errorf("reverse listener: %s", RedactForOutput(m.Msg))
+							return
+						}
 						switch m.Cmd {
 						case "open":
 							if !m.OK {
-								logf("[pf -R] listen failed: %s", m.Msg)
+								errs <- fmt.Errorf("reverse listen: %s", RedactForOutput(m.Msg))
 								return
 							}
 						case "rconn":
-							// 子连接 ID 在 Path；先拨本地目标再入泵（订阅在 pumpConn 内做，
-							// agent 先发的 pfdata 会被 routeMsg 信箱缓存不丢）
+							// The reader reserves this child before the announcement.
 							child := m.Path
+							sub := inbox.sub.takeChild(child)
+							if sub == nil {
+								errs <- errors.New("missing reverse child subscription")
+								return
+							}
 							go func(child, target string) {
+								childInbox := sub.asStream()
+								defer childInbox.release()
 								conn, err := net.DialTimeout("tcp", target, 8*time.Second)
 								if err != nil {
 									if perr := s.c.send(&wa.Msg{T: "pfend", Agent: s.agentID, ID: child, Cmd: "rst"}); perr != nil {
@@ -199,7 +216,7 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 									}
 									return
 								}
-								s.pumpConn(child, conn)
+								s.pumpConnWith(child, conn, childInbox.frames)
 							}(child, target)
 						}
 					}
@@ -222,29 +239,45 @@ func (s *pfSess) run(logf func(string, ...interface{})) error {
 			}
 		}
 	}()
+	var runErr error
 	select {
 	case <-s.stop:
-	case err := <-errs:
-		return err
+	case <-s.c.doneCh:
+		runErr = errConnClosed
+	case runErr = <-errs:
 	}
+	s.close()
 	wg.Wait()
-	return nil
+	return runErr
 }
 
 // forwardDial -L/-D：本地连接 → agent 拨目标
 func (s *pfSess) forwardDial(local net.Conn, target string) {
-	id := s.c.nextID("pfc")
-	ch := s.c.subscribe(id)
-	defer s.c.unsubscribe(id)
+	id := s.c.nextRequestID("pfc")
+	inbox, err := s.c.openStream(id, s.agentID, "pf", "pfdata", "pfend")
+	if err != nil {
+		s.logError("[pf] subscription: %v", err)
+		_ = local.Close()
+		return
+	}
+	defer inbox.release()
+	ch := inbox.frames
 	if err := s.c.send(&wa.Msg{T: "pf", Agent: s.agentID, ID: id, Cmd: "dial", Path: target}); err != nil {
 		s.logError("[pf] dial request not sent for %s: %v; closing local connection", shortID(id), err)
 		_ = local.Close()
 		return
 	}
 	// 等 open
+	opening := time.NewTimer(15 * time.Second)
+	defer opening.Stop()
 	for {
 		select {
 		case m := <-ch:
+			if m.T == "err" || m.T == "pfend" {
+				s.logError("[pf] open failed: %s", RedactForOutput(m.Msg))
+				_ = local.Close()
+				return
+			}
 			if m.T == "pf" && m.Cmd == "open" {
 				if !m.OK {
 					_ = local.Close()
@@ -252,7 +285,7 @@ func (s *pfSess) forwardDial(local net.Conn, target string) {
 				}
 				goto opened
 			}
-		case <-time.After(15 * time.Second):
+		case <-opening.C:
 			_ = local.Close()
 			return
 		case <-s.c.doneCh:
@@ -323,13 +356,6 @@ func (s *pfSess) serveSocks5(local net.Conn) {
 	s.forwardDial(local, target)
 }
 
-// pumpConn 用已订阅的 ch 驱动双向转发（open 握手已完成的连接）。
-func (s *pfSess) pumpConn(id string, conn net.Conn) {
-	ch := s.c.subscribe(id)
-	defer s.c.unsubscribe(id)
-	s.pumpConnWith(id, conn, ch)
-}
-
 func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 	done := make(chan struct{})
 	var closeOnce sync.Once
@@ -365,8 +391,13 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 				return
 			case <-s.stop:
 				return
+			case <-s.c.doneCh:
+				return
 			case m := <-ch:
 				switch m.T {
+				case "err":
+					teardown("stream", errors.New(RedactForOutput(m.Msg)))
+					return
 				case "pfdata":
 					raw, err := base64.StdEncoding.DecodeString(m.D)
 					if err != nil {
