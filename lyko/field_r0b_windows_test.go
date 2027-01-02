@@ -21,7 +21,7 @@ import (
 
 // Run on Windows with go test -tags integration -run TestFieldR0bWSS ./lyko.
 // Real processes, TLS verification and disk commits. Only the test builds
-// pause the node before fend and force the same client ID across processes.
+// hold a completed fend in transit and force the same client ID across processes.
 // The hub, its route IDs, and all deadlines are unmodified.
 func TestFieldR0bWSS(t *testing.T) {
 	dir := t.TempDir()
@@ -66,13 +66,21 @@ func TestFieldR0bWSS(t *testing.T) {
 	}
 	overlay("lyko/subscription.go", "return trackedRequestPrefix + c.nextID(kind)", `if kind == "g" { return trackedRequestPrefix + "g-reused" }
  `)
-	overlay("lykod/fs.go", `a.send(&wa.Msg{T: "fend", ID: id, OK: true, Size: size, SHA256: hex.EncodeToString(h.Sum(nil))})`, `
+	// Hold the encoded response after the worker completes. Delaying the
+	// worker itself would exercise cancellation, never a late receipt.
+	const receipt = `&wa.Msg{T: "fend", ID: id, OK: true, Size: size, SHA256: hex.EncodeToString(h.Sum(nil))}`
+	overlay("lykod/fs.go", "r.send("+receipt+")", `
  if _, err := os.Stat(p+".hold"); err == nil {
-  if err := os.WriteFile(p+".ready", []byte(id), 0600); err != nil { panic(err) }
-  for {
-   if _, err := os.Stat(p+".hold"); os.IsNotExist(err) { break }
-   time.Sleep(10 * time.Millisecond)
-  }
+  wire := wa.EncodeMsg(`+receipt+`)
+  go func() {
+   if err := os.WriteFile(p+".ready", []byte(id), 0600); err != nil { panic(err) }
+   for {
+    if _, err := os.Stat(p+".hold"); os.IsNotExist(err) { break }
+    time.Sleep(10 * time.Millisecond)
+   }
+   select { case r.lo <- wire: case <-r.done: }
+  }()
+  return
  }
  `)
 	write(path("overlay.json"), mustJSON(map[string]any{"Replace": replace}))
