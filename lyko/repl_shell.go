@@ -55,16 +55,25 @@ func (r *replState) shellRecordDir() string {
 
 func (r *replState) finishRawShell(reason, errMsg string) error {
 	rec := r.shellRec
+	sub := r.shellSub
 	r.shellRec = nil
+	r.shellSub = nil
 	r.shellOn = false
 	r.shellPTY = false
 	r.ptyNodeEpoch = 0
 	r.ptyTargetEpoch = 0
 	r.shellID = ""
-	if rec == nil {
-		return nil
+	var closeErr error
+	if rec != nil {
+		closeErr = rec.close(reason, errMsg)
 	}
-	return rec.close(reason, errMsg)
+	// Release only after the session state is cleared: later frames can no
+	// longer revive this session, and the tracked-request path counts them as
+	// drops instead of recreating a legacy route or mirroring into msgCh.
+	if sub != nil {
+		sub.release()
+	}
+	return closeErr
 }
 
 func (r *replState) finishRawShellReport(reason, errMsg string) {
@@ -276,13 +285,24 @@ func (r *replState) startUnsafeRawShellMode(pty bool) {
 		fmt.Fprintln(console, "[shell] PTY target unavailable")
 		return
 	}
-	shellID := c.nextID("sh")
+	shellID := c.nextRequestID("sh")
+	sub, oerr := c.openShellInbox(shellID, agentID)
+	if oerr != nil {
+		msg := "open shell response inbox: " + oerr.Error()
+		fmt.Fprintf(console, "[raw shell refused] %s\n", RedactForOutput(msg))
+		activeAudit.Log(clientAuditEntry{
+			Source: replShellAuditSource, Agent: agentID, Action: "shell_open", Target: shellID,
+			Session: shellID, Decision: "error", OK: false, ExitCode: exitFailed, Error: msg,
+		})
+		return
+	}
 	recMode := shellRecordMode
 	if pty {
 		recMode = shellRecordModePTY
 	}
 	rec, err := newShellRecorderMode(r.shellRecordDir(), agentID, shellID, recMode)
 	if err != nil {
+		sub.release()
 		fmt.Fprintf(console, "[raw shell refused] 无法开始会话录制：%s\n", RedactForOutput(err.Error()))
 		activeAudit.Log(clientAuditEntry{
 			Source: replShellAuditSource, Agent: agentID, Action: "shell_open", Target: shellID,
@@ -294,6 +314,7 @@ func (r *replState) startUnsafeRawShellMode(pty bool) {
 	r.shellOn = true
 	r.shellID = shellID
 	r.shellRec = rec
+	r.shellSub = sub
 	r.shellPTY = pty
 	r.ptyEndClean = false
 	recPath := rec.Path()

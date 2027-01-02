@@ -222,8 +222,30 @@ func (r *replState) runPTYShell() {
 		}
 	}()
 	for r.shellOn && r.shellPTY && !r.quit {
+		var shellWake <-chan struct{}
+		shellSub := r.shellSub
+		if c != nil && shellSub != nil {
+			// Snapshot before draining so a frame delivered during the drain
+			// closes this wake channel rather than being missed by the select.
+			shellWake = shellSub.changedChan()
+			r.drainShellInbox(c, shellSub)
+			if !r.shellOn || !r.shellPTY || r.shellSub != shellSub {
+				// Remote exit, error, overflow or target loss ended this session.
+				continue
+			}
+		}
 		select {
 		case b, ok := <-r.ed.inCh:
+			// Prefer frames already received from the session over new local
+			// input, so a queued remote exit/error is reported before bytes can
+			// still be sent into an ended shell.
+			if c != nil && r.shellSub != nil {
+				shellSub = r.shellSub
+				r.drainShellInbox(c, shellSub)
+				if !r.shellOn || !r.shellPTY || r.shellSub != shellSub {
+					continue
+				}
+			}
 			if !ok {
 				if r.ptySessionCurrent(c) {
 					r.finishRawShellOnREPLExit("input_closed", "stdin closed")
@@ -257,12 +279,21 @@ func (r *replState) runPTYShell() {
 			}
 		case m, ok := <-c.msgCh:
 			if !ok {
+				// Deliver any terminal already queued behind final output before
+				// reporting the closed connection generation.
+				if r.shellOn && r.shellSub != nil {
+					r.drainShellInbox(c, r.shellSub)
+					if !r.shellOn {
+						continue
+					}
+				}
 				r.finishRawShellReportResult("connection_closed", "connection closed", false)
 				return
 			}
 			if r.ptySessionCurrent(c) {
 				r.asyncMsg(m)
 			}
+		case <-shellWake:
 		case <-ticker.C:
 			if !r.ptySessionCurrent(c) {
 				return

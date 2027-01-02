@@ -75,6 +75,7 @@ type replState struct {
 	ptyTargetEpoch uint64
 	shellID        string
 	shellRec       *shellRecorder
+	shellSub       *request // raw shell's owned bounded inbox (see shell_inbox.go)
 	shellTTY       func() bool
 	prev           string
 	quit           bool
@@ -199,11 +200,36 @@ func (r *replState) readLine() (string, error) {
 		ch <- lineRes{l, err}
 	}()
 	for {
+		c := r.getC()
+		var shellWake <-chan struct{}
+		var shellSub *request
+		if c != nil && r.shellOn && r.shellSub != nil {
+			shellSub = r.shellSub
+			// Snapshot before draining: a frame delivered during the drain closes
+			// this snapshot and wakes the select below, so no exit is left unseen.
+			shellWake = shellSub.changedChan()
+			r.drainShellInbox(c, shellSub)
+			if !r.shellOn || r.shellSub != shellSub {
+				// Remote exit, error or inbox overflow ended the session while
+				// draining. Clear the released inbox and keep waiting for input.
+				continue
+			}
+		}
 		select {
 		case res := <-ch:
 			return res.line, res.err
-		case m, ok := <-r.getC().msgCh:
+		case <-shellWake:
+		case m, ok := <-c.msgCh:
 			if !ok {
+				// The connection read loop closes msgCh after dispatching every
+				// frame. Drain the owned inbox once more so an exit already queued
+				// behind the final output is not masked by the channel close.
+				if r.shellOn && r.shellSub != nil {
+					r.drainShellInbox(c, r.shellSub)
+					if !r.shellOn {
+						continue
+					}
+				}
 				return "", errConnClosed
 			}
 			r.asyncMsg(m)

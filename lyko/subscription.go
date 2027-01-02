@@ -266,6 +266,14 @@ func (r *request) release() {
 // draining its buffered frames and removing the legacy entry, so no frame is
 // left in a lazy mailbox.
 func (c *ctl) openRequest(id, agentID string, allowed ...string) (*request, error) {
+	return c.openRequestWithLimits(id, agentID, 0, 0, allowed...)
+}
+
+// openRequestWithLimits registers a tracked request using explicit queue limits
+// when provided. Zero limits keep the existing c.subMaxMsgs/c.subMaxBytes test
+// overrides and defaults; positive limits are used for session classes such as
+// raw shell that need a larger (but still bounded) reorder buffer.
+func (c *ctl) openRequestWithLimits(id, agentID string, limitMsgs, limitBytes int, allowed ...string) (*request, error) {
 	if id == "" {
 		return nil, errors.New("request id is empty")
 	}
@@ -307,7 +315,13 @@ func (c *ctl) openRequest(id, agentID string, allowed ...string) (*request, erro
 	}
 	adopt(id)
 
-	maxMsgs, maxBytes := c.subMaxMsgs, c.subMaxBytes
+	maxMsgs, maxBytes := limitMsgs, limitBytes
+	if maxMsgs <= 0 {
+		maxMsgs = c.subMaxMsgs
+	}
+	if maxBytes <= 0 {
+		maxBytes = c.subMaxBytes
+	}
 	if maxMsgs <= 0 {
 		maxMsgs = defaultSubMaxMsgs
 	}
