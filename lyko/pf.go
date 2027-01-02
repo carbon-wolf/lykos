@@ -406,6 +406,11 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 					}
 					_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 					if _, err := conn.Write(raw); err != nil {
+						select {
+						case <-done:
+							return
+						default:
+						}
 						teardown("local tunnel write failed", err)
 						return
 					}
@@ -476,7 +481,15 @@ func (s *pfSess) pumpConnWith(id string, conn net.Conn, ch chan wa.Msg) {
 		}
 	}()
 
-	<-done
+	// A slow local reader can block the downstream Write while the other
+	// pump blocks in Read. Neither pump can then observe the stop channels.
+	select {
+	case <-done:
+	case <-s.stop:
+		half()
+	case <-s.c.doneCh:
+		half()
+	}
 	wg.Wait()
 }
 

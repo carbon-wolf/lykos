@@ -786,8 +786,8 @@ func (r *replState) handleLine(line string) {
 		}()
 	case "vnc":
 		if len(in.Args) >= 1 && in.Args[0] == "stop" {
-			if curVncViewer != nil {
-				curVncViewer.stopOnce.Do(func() { close(curVncViewer.stop) })
+			if viewer := curVncViewer.Load(); viewer != nil {
+				viewer.stopOnce.Do(func() { close(viewer.stop) })
 				fmt.Fprintln(console, "[vnc] 已请求停止")
 			} else {
 				fmt.Fprintln(console, "[vnc] 当前无 vnc 会话")

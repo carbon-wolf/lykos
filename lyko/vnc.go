@@ -34,20 +34,22 @@ type vncOpts struct {
 }
 
 type vncViewer struct {
-	c          *ctl
-	aid        string
-	sessID     string
-	opts       vncOpts
-	stop       chan struct{}
-	stopOnce   sync.Once
-	srv        *http.Server
-	clients    sync.Map // map[*wsClient]bool
-	nclients   int32
-	bytesIn    int64
-	framesIn   int64
-	lastActive int64
-	metaMu     sync.Mutex
-	metaMsg    []byte
+	c            *ctl
+	aid          string
+	sessID       string
+	opts         vncOpts
+	stop         chan struct{}
+	stopOnce     sync.Once
+	shutdownOnce sync.Once
+	logf         func(string, ...interface{})
+	srv          *http.Server
+	clients      sync.Map // map[*wsClient]bool
+	nclients     int32
+	bytesIn      int64
+	framesIn     int64
+	lastActive   int64
+	metaMu       sync.Mutex
+	metaMsg      []byte
 }
 
 type wsClient struct {
@@ -55,9 +57,10 @@ type wsClient struct {
 	out      chan []byte
 	stop     chan struct{}
 	stopOnce sync.Once
+	queued   atomic.Int64
 }
 
-var curVncViewer *vncViewer // REPL 当前 vnc 会话（vnc stop 用）
+var curVncViewer atomic.Pointer[vncViewer] // REPL 当前 vnc 会话（vnc stop 用）
 
 func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{})) error {
 	v := &vncViewer{
@@ -65,8 +68,9 @@ func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{}
 		stop:   make(chan struct{}),
 		sessID: c.nextRequestID("vnc"),
 	}
-	curVncViewer = v
-	defer func() { curVncViewer = nil }()
+	v.logf = logf
+	curVncViewer.Store(v)
+	defer curVncViewer.CompareAndSwap(v, nil)
 	inbox, err := c.openStream(v.sessID, aid, "vnc", "vframe")
 	if err != nil {
 		return err
@@ -106,11 +110,18 @@ func (c *ctl) vncOpen(aid string, opts vncOpts, logf func(string, ...interface{}
 			}
 		case <-c.doneCh:
 			return fmt.Errorf("控制连接已断开")
+		case <-v.stop:
+			return nil
 		case <-opening.C:
 			return fmt.Errorf("vnc start 超时（agent 无响应）")
 		}
 	}
 opened:
+	select {
+	case <-v.stop:
+		return nil
+	default:
+	}
 	// 本地监听端口
 	addr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
 	ln, err := net.Listen("tcp", addr)
@@ -190,10 +201,45 @@ opened:
 }
 
 func (v *vncViewer) shutdown() {
-	v.stopOnce.Do(func() {
-		close(v.stop)
+	v.stopOnce.Do(func() { close(v.stop) })
+	v.shutdownOnce.Do(func() {
+		// Server.Close does not own upgraded WebSockets. Close the listener
+		// and every hijacked connection, even after a REPL stop signal.
 		_ = v.srv.Close()
+		v.clients.Range(func(k, _ any) bool {
+			k.(*wsClient).close()
+			return true
+		})
 	})
+}
+
+func (cl *wsClient) close() {
+	cl.stopOnce.Do(func() {
+		close(cl.stop)
+		if cl.conn != nil {
+			_ = cl.conn.Close()
+		}
+	})
+}
+
+// Tile deltas depend on earlier frames. A gap would leave stale pixels on
+// screen, so disconnect only the lagging viewer instead of dropping deltas.
+func (v *vncViewer) enqueue(cl *wsClient, msg []byte) bool {
+	size := int64(len(msg))
+	if cl.queued.Add(size) <= defaultSubMaxBytes {
+		select {
+		case cl.out <- msg:
+			return true
+		default:
+		}
+	}
+	cl.queued.Add(-size)
+	v.clients.Delete(cl)
+	cl.close()
+	if v.logf != nil {
+		v.logf("[vnc] 查看器帧队列超限，已断开该查看器")
+	}
+	return false
 }
 
 func (v *vncViewer) setLastMeta(msg []byte) {
@@ -228,18 +274,21 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 		defer atomic.AddInt32(&v.nclients, -1)
 		v.clients.Store(cl, true)
 		defer v.clients.Delete(cl)
+		defer cl.close()
+		// Cover an upgrade racing shutdown after its client scan.
+		select {
+		case <-v.stop:
+			return
+		default:
+		}
 		if v.opts.ViewOnly {
 			ro, _ := json.Marshal(map[string]interface{}{"type": "ro"})
-			select {
-			case cl.out <- append([]byte{0}, ro...):
-			default:
+			if !v.enqueue(cl, append([]byte{0}, ro...)) {
+				return
 			}
 		}
-		if meta := v.lastMeta(); meta != nil {
-			select {
-			case cl.out <- meta:
-			default:
-			}
+		if meta := v.lastMeta(); meta != nil && !v.enqueue(cl, meta) {
+			return
 		}
 		// 请求 agent 强制发一帧整帧：浏览器接入晚于会话启动时否则拿不到首帧内容
 		if err := v.c.send(&wa.Msg{T: "vnc", Agent: v.aid, ID: v.sessID, Cmd: "refresh"}); err != nil {
@@ -255,6 +304,7 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 			for {
 				select {
 				case msg := <-cl.out:
+					cl.queued.Add(-int64(len(msg)))
 					_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 					if err := ws.WriteMessage(websocket.BinaryMessage, msg); err != nil {
 						logf("[vnc] 查看器写失败: %v; 关闭该查看器连接", err)
@@ -282,8 +332,7 @@ func (v *vncViewer) mux(logf func(string, ...interface{})) *http.ServeMux {
 			}
 		}
 		v.clients.Delete(cl)
-		cl.stopOnce.Do(func() { close(cl.stop) })
-		_ = ws.Close()
+		cl.close()
 		<-done
 		logf("[vnc] 查看器连接断开")
 	})
@@ -295,11 +344,7 @@ func (v *vncViewer) broadcast(msg []byte) {
 		return
 	}
 	v.clients.Range(func(k, _ interface{}) bool {
-		cl := k.(*wsClient)
-		select {
-		case cl.out <- msg:
-		default: // 客户端消费不动：丢帧保活
-		}
+		v.enqueue(k.(*wsClient), msg)
 		return true
 	})
 }
